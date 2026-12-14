@@ -24,7 +24,10 @@ class PlannedToolCall:
         direct_response: Optional[str] = None,
         routed_by_llm: bool = False,
         llm_tool_call_id: Optional[str] = None,
-        raw_assistant_message: Optional[Dict[str, Any]] = None
+        raw_assistant_message: Optional[Dict[str, Any]] = None,
+        model_tier: Optional[str] = None,
+        confidence: float = 1.0,
+        used_fallback: bool = False,
     ):
         self.tool_name = tool_name
         self.arguments = arguments
@@ -32,44 +35,154 @@ class PlannedToolCall:
         self.routed_by_llm = routed_by_llm
         self.llm_tool_call_id = llm_tool_call_id
         self.raw_assistant_message = raw_assistant_message
+        self.model_tier = model_tier
+        self.confidence = confidence
+        self.used_fallback = used_fallback
 
 
 class IntentRouter:
-    """Routes user input to structured tool calls via LLM tool calling or semantic heuristic parsing."""
+    """Hybrid deterministic-first intent router."""
 
-    def route_intent(self, user_text: str, conversation_history: List[Dict[str, str]]) -> Tuple[Optional[PlannedToolCall], Optional[str]]:
+    @staticmethod
+    def _estimate_complexity(text: str, session_context: Optional[Dict[str, Any]] = None) -> str:
+        """Select lightweight ('fast') vs capable ('complex') LLM tier without logging private data."""
+        ctx = session_context or {}
+        if ctx.get("active_email") or ctx.get("active_email_draft"):
+            return "complex"
+        lower = text.lower()
+        complex_markers = (
+            "summarize", "compare", "analyze", "analyse", "draft", "compose",
+            "reply", "respond", "what do they want", "what does the sender want",
+            "plan ", "research", "explain", "shorter", "rewrite", "critique", "review",
+            "recommend", "synthesize", "step by step",
+        )
+        if any(m in lower for m in complex_markers) or len(text.split()) >= 18:
+            return "complex"
+        return "fast"
+
+    def route_intent(
+        self,
+        user_text: str,
+        conversation_history: List[Dict[str, str]],
+        session_context: Optional[Dict[str, Any]] = None,
+        route_meta: Optional[Dict[str, Any]] = None,
+        device_id: Optional[str] = None,
+    ) -> Tuple[Optional[PlannedToolCall], Optional[str]]:
         """
         Determines the intended tool call and arguments from natural language input.
         Returns a tuple of (PlannedToolCall, direct_text_response).
         """
         clean_text = user_text.strip().rstrip(".?!")
 
+        # 0. Permanent financial-action boundary (deterministic, overrides LLM/fast-path)
+        from app.security.financial_guard import is_financial_transaction_text, inspect_tool_call_financial_policy, record_financial_block
+        is_fin, fin_reason = is_financial_transaction_text(clean_text)
+        if is_fin:
+            record_financial_block("intent_router", clean_text)
+            if route_meta is not None:
+                route_meta.update({"route_type": "blocked", "model_tier": None, "used_fallback": False})
+            return None, fin_reason
+
         # 1. Security policy check for sensitive credential requests
         is_restricted, reason = SecurityInspector.is_query_restricted(clean_text)
         if is_restricted:
+            if route_meta is not None:
+                route_meta.update({"route_type": "blocked", "model_tier": None, "used_fallback": False})
             return None, reason
 
         # 2. Fast-path deterministic parsing for high-frequency commands
-        fast_call, fast_reply = self._fast_path_parse(clean_text)
+        fast_call, fast_reply = self.route_fast_path(clean_text)
         if fast_call or fast_reply:
+            if route_meta is not None:
+                route_meta.update({"route_type": "deterministic", "model_tier": None, "used_fallback": False})
             return fast_call, fast_reply
 
-        # 3. LLM tool-calling / reasoning (Cloud BYOK or Local Zero-Key Ollama)
-        if llm_manager.resolve_active_backend() is not None:
+        # 3. LLM tool-calling / reasoning or deterministic offline fallback
+        planned_call, direct_reply, cog_meta = self.route_cognitive_or_fallback(
+            clean_text,
+            conversation_history,
+            session_context=session_context,
+            device_id=device_id,
+        )
+        if route_meta is not None:
+            route_meta.update({
+                "route_type": cog_meta.get("route_type", "deterministic"),
+                "model_tier": cog_meta.get("model_tier"),
+                "used_fallback": bool(cog_meta.get("used_fallback", False)),
+            })
+        return planned_call, direct_reply
+
+    def route_fast_path(self, clean_text: str) -> Tuple[Optional[PlannedToolCall], Optional[str]]:
+        """Expose validated Path A fast-path classification cleanly for PathAClassifier."""
+        return self._fast_path_parse(clean_text)
+
+    def route_cognitive_or_fallback(
+        self,
+        clean_text: str,
+        conversation_history: List[Dict[str, str]],
+        *,
+        session_context: Optional[Dict[str, Any]] = None,
+        device_id: Optional[str] = None,
+    ) -> Tuple[Optional[PlannedToolCall], Optional[str], Dict[str, Any]]:
+        """Run LLM routing with ToolSelector pruning, falling back safely and honestly on offline/errors."""
+        from app.security.financial_guard import inspect_tool_call_financial_policy, record_financial_block
+
+        complexity = self._estimate_complexity(clean_text, session_context=session_context)
+        backend = llm_manager.resolve_active_backend(complexity=complexity)
+        llm_attempted = False
+        llm_failed = False
+
+        if backend is not None:
+            llm_attempted = True
             try:
-                llm_call = self._call_llm(clean_text, conversation_history)
+                llm_call = self._call_llm(
+                    clean_text,
+                    conversation_history,
+                    session_context=session_context,
+                    complexity=complexity,
+                    device_id=device_id,
+                )
                 if llm_call:
+                    is_fin_tool, fin_tool_reason = inspect_tool_call_financial_policy(
+                        llm_call.tool_name, llm_call.arguments, clean_text
+                    )
+                    if is_fin_tool:
+                        record_financial_block("llm_router", f"{clean_text} -> {llm_call.tool_name}")
+                        return None, fin_tool_reason, {
+                            "route_type": "blocked",
+                            "model_tier": llm_call.model_tier or backend.get("tier") or complexity,
+                            "used_fallback": False,
+                            "complexity": complexity,
+                            "reason": "financial_guard_llm_block",
+                        }
+                    meta = {
+                        "route_type": "llm",
+                        "model_tier": llm_call.model_tier or backend.get("tier") or complexity,
+                        "used_fallback": False,
+                        "complexity": complexity,
+                        "reason": "llm_direct_reply" if (llm_call.direct_response and not llm_call.tool_name) else f"llm_tool:{llm_call.tool_name}",
+                    }
                     if llm_call.direct_response and not llm_call.tool_name:
-                        return None, llm_call.direct_response
-                    return llm_call, None
+                        return None, llm_call.direct_response, meta
+                    return llm_call, None, meta
+                llm_failed = True
             except Exception as ex:
+                llm_failed = True
                 logger.warning(f"LLM tool calling error, falling back to local heuristic parser: {ex}")
 
-        # 4. Local heuristic parser for offline reliability
-        return self._semantic_parse(clean_text)
+        fallback_call, fallback_reply = self._semantic_parse(clean_text)
+        if fallback_call and llm_failed:
+            fallback_call.used_fallback = True
+        return fallback_call, fallback_reply, {
+            "route_type": "llm_fallback" if (llm_failed or llm_attempted) else "deterministic",
+            "model_tier": backend.get("tier") if (llm_attempted and backend) else None,
+            "used_fallback": bool(llm_failed or llm_attempted),
+            "complexity": complexity,
+            "reason": "llm_fallback" if llm_attempted else "offline_deterministic",
+        }
 
     def _strip_wake_prefix(self, text: str) -> Tuple[str, str]:
-        """Strip leading wake phrase while preserving original casing and trimmed lowercase version."""
+        """Strip leading wake phrase and conversational correction prefixes while preserving original casing."""
         clean = text.strip().rstrip(".?!")
         lower = clean.lower()
         for wp in WAKE_PREFIXES:
@@ -78,11 +191,78 @@ class IntentRouter:
                 clean = clean[prefix_len:].lstrip(", ").strip()
                 lower = clean.lower()
                 break
+        corr = re.match(r"^(?:actually|instead|wait|on\s+second\s+thought|sorry)[,\s]+(.+)$", clean, re.IGNORECASE)
+        if corr:
+            clean = corr.group(1).strip()
+            lower = clean.lower()
         return clean, lower
 
+    @staticmethod
+    def _classify_preference(raw_value: str) -> Tuple[str, str]:
+        """Map 'remember that I prefer <X>' to the accurate preference category key instead of hardcoding music."""
+        val = raw_value.strip(" .?!'\"")
+        low = val.lower()
+        editors = {
+            "vs code": "Visual Studio Code",
+            "vscode": "Visual Studio Code",
+            "visual studio code": "Visual Studio Code",
+            "cursor": "Cursor",
+            "pycharm": "PyCharm",
+            "sublime": "Sublime Text",
+            "neovim": "Neovim",
+            "vim": "Vim",
+            "intellij": "IntelliJ IDEA",
+        }
+        if low in editors:
+            return "preferred_editor", editors[low]
+        browsers = {
+            "chrome": "Google Chrome",
+            "google chrome": "Google Chrome",
+            "edge": "Microsoft Edge",
+            "microsoft edge": "Microsoft Edge",
+            "firefox": "Firefox",
+            "brave": "Brave",
+        }
+        if low in browsers:
+            return "preferred_browser", browsers[low]
+        if any(m in low for m in ("spotify", "youtube", "apple music", "yt music", "tidal")):
+            return "preferred_music_app", val.title()
+        slug = re.sub(r"[^a-z0-9]+", "_", low).strip("_")[:32] or "general"
+        return f"preference_{slug}", val
+
     def _fast_path_parse(self, text: str) -> Tuple[Optional[PlannedToolCall], Optional[str]]:
-        """Deterministic resolution for high-frequency unambiguous desktop operations."""
+        """Deterministic resolution for high-frequency unambiguous operations without invoking an LLM."""
         clean, lower = self._strip_wake_prefix(text)
+
+        # Basic greetings & fixed assistant controls (skip unnecessary LLM calls)
+        if lower in ("", "hi", "hello", "hey", "hey there", "yo"):
+            return None, "Hello, boss. DADUS is ready. How can I help?"
+        if lower in ("good morning", "morning"):
+            return None, "Good morning, boss. Ready when you are."
+        if lower in ("good afternoon", "afternoon"):
+            return None, "Good afternoon, boss. How can I help?"
+        if lower in ("good evening", "evening"):
+            return None, "Good evening, boss. How can I assist?"
+        if lower in ("how are you", "how are you doing", "status report"):
+            return None, "All systems operational, boss. What would you like me to handle?"
+        if lower in ("thanks", "thank you", "thank you dadus", "thanks dadus", "great job", "awesome"):
+            return None, "You're welcome, boss."
+
+        if lower in ("stop", "stop talking", "stop speaking", "stop reading", "be quiet", "quiet", "halt"):
+            from app.voice.tts import get_tts_provider
+            try:
+                get_tts_provider().stop()
+            except Exception:
+                pass
+            return None, "Stopped, boss."
+
+        # Missing-target deterministic clarifications for bare commands
+        if lower in ("open", "launch", "start"):
+            return PlannedToolCall(tool_name="open_app", arguments={"app_name": ""}), None
+        if lower in ("call", "dial", "phone"):
+            return PlannedToolCall(tool_name="call_contact", arguments={"contact_name": ""}), None
+        if lower in ("send email", "send an email", "write email", "write an email"):
+            return None, "Boss, who should I send the email to and what should it say?"
 
         # Compound command: "open <app> and play <song>"
         yt_and_play = re.search(r"open\s+youtube\s+and\s+(?:play|put\s+on|listen\s+to)\s+(?:song\s+)?(.+)", clean, re.IGNORECASE)
@@ -192,12 +372,59 @@ class IntentRouter:
         if any(p in lower for p in ["open gmail", "launch gmail", "go to gmail"]):
             return PlannedToolCall(tool_name="open_gmail", arguments={}), None
 
-        # Calendar operations - dynamically extract title and time if present
+        # Calendar operations - dynamically extract title and time if present; clarify missing fields
         cal_match = re.search(r"\b(?:create|add|schedule)\s+(?:a\s+)?calendar\s+event(?:\s+(?:for|called|named)?\s+([^,]+?))?(?:\s+(?:at|on|for)\s+([0-9a-zA-Z\s:]+))?$", clean, re.IGNORECASE)
         if cal_match or any(p in lower for p in ["create a calendar event", "create calendar event", "add calendar event", "add event to calendar", "new calendar event"]):
-            ev_title = (cal_match.group(1).strip(" .?!'\"") if cal_match and cal_match.group(1) else "New Event")
-            ev_time = (cal_match.group(2).strip(" .?!'\"") if cal_match and cal_match.group(2) else "tomorrow at 10 AM")
+            ev_title = (cal_match.group(1).strip(" .?!'\"") if cal_match and cal_match.group(1) else "")
+            ev_time = (cal_match.group(2).strip(" .?!'\"") if cal_match and cal_match.group(2) else "")
             return PlannedToolCall(tool_name="create_schedule_item", arguments={"title": ev_title, "start_time": ev_time}), None
+
+        # Reminder modification & creation fast-path
+        mod_rem_fast = re.search(
+            r"\b(?:change|modify|move|reschedule|update)\s+(?:(?:that|this|the|my)\s+)?(?:(.+?)\s+)?reminder(?:\s+to|\s+for|\s+at)\s+(.+)",
+            clean,
+            re.IGNORECASE,
+        )
+        if mod_rem_fast:
+            rem_ref = (mod_rem_fast.group(1) or "").strip(" .?!'\"") or None
+            new_t = mod_rem_fast.group(2).strip(" .?!'\"")
+            return PlannedToolCall(tool_name="modify_reminder", arguments={"new_time": new_t, "reminder_id_or_title": rem_ref}), None
+
+        create_rem_fast = re.search(
+            r"\b(?:create|set|add)\s+(?:a\s+)?reminder(?:\s+to\s+(.+?))?(?:\s+(?:for|at|on)\s+(.+))?$",
+            clean,
+            re.IGNORECASE,
+        )
+        if create_rem_fast:
+            raw_title = (create_rem_fast.group(1) or "").strip(" .?!'\"")
+            raw_time = (create_rem_fast.group(2) or "").strip(" .?!'\"")
+            return PlannedToolCall(tool_name="create_reminder", arguments={"title": raw_title, "time": raw_time}), None
+
+        # Natural reminders: "Remind me tomorrow to follow up with Vikram", "Remind me at 5 PM to call Alex", "Remind me to ..."
+        rec_rem_fast = re.search(
+            r"\bremind\s+me\s+(every\s+day\s+at\s+[0-9:\sAPMapm]+|daily\s+at\s+[0-9:\sAPMapm]+|every\s+morning\s+at\s+[0-9:\sAPMapm]+)\s+to\s+(.+)",
+            clean,
+            re.IGNORECASE,
+        )
+        if rec_rem_fast:
+            return PlannedToolCall(
+                tool_name="create_reminder",
+                arguments={"title": rec_rem_fast.group(2).strip(" .?!'\""), "time": rec_rem_fast.group(1).strip()},
+            ), None
+
+        nat_rem_fast = re.search(
+            r"\bremind\s+me\s+(?:(tomorrow(?:\s+at\s+[0-9:\sAPMapm]+)?|today(?:\s+at\s+[0-9:\sAPMapm]+)?|at\s+[0-9:\sAPMapm]+|in\s+\d+\s+(?:minute|minutes|min|mins|hour|hours|hr|hrs))\s+)?to\s+(.+?)(?:\s+(tomorrow(?:\s+at\s+[0-9:\sAPMapm]+)?|today(?:\s+at\s+[0-9:\sAPMapm]+)?|at\s+[0-9:\sAPMapm]+|in\s+\d+\s+(?:minute|minutes|min|mins|hour|hours|hr|hrs)))?$",
+            clean,
+            re.IGNORECASE,
+        )
+        if nat_rem_fast:
+            t_raw = (nat_rem_fast.group(1) or nat_rem_fast.group(3) or "").strip(" .?!'\"")
+            t_raw = re.sub(r"^(?:at)\s+", "", t_raw, flags=re.IGNORECASE).strip()
+            title_raw = (nat_rem_fast.group(2) or "").strip(" .?!'\"")
+            return PlannedToolCall(tool_name="create_reminder", arguments={"title": title_raw, "time": t_raw}), None
+
+        if lower in ("remind me", "set reminder", "set a reminder", "add reminder", "add a reminder", "create reminder", "create a reminder"):
+            return PlannedToolCall(tool_name="create_reminder", arguments={"title": "", "time": ""}), None
 
         # Music application - resolved from user long-term preferences
         if any(p in lower for p in ["open my music application", "open music app", "open my music app", "open music"]):
@@ -219,11 +446,71 @@ class IntentRouter:
         if any(p in lower for p in ["resume my work", "resume work", "restore my workstation", "restore my workspace", "restore workstation", "resume workspace"]):
             return PlannedToolCall(tool_name="restore_workstation_state", arguments={"name": "latest"}), None
 
-        # Find contact - routes to dedicated find_contact tool instead of placing call
+        # Unambiguous high-frequency system, media, clock & search controls (prevents redundant LLM roundtrips)
+        if any(q in lower for q in [
+            "what time is it", "what's the time", "what is the time", "current time", "tell me the time",
+            "what is today's date", "what's today's date", "today's date", "current date", "what is the date", "what day is it",
+        ]):
+            return PlannedToolCall(tool_name="get_current_time", arguments={}), None
+
+        if any(p in lower for p in ["morning briefing", "daily briefing", "give me my briefing", "my briefing"]):
+            return PlannedToolCall(tool_name="get_daily_briefing", arguments={}), None
+
+        if any(p in lower for p in ["what are my tasks today", "what tasks do i have today", "tasks today", "my tasks", "list tasks", "show tasks", "show my tasks"]):
+            return PlannedToolCall(tool_name="list_tasks", arguments={"status": "pending"}), None
+
+        if lower in ["system status", "computer status", "check system status"] or any(p in lower for p in ["cpu usage", "how much ram", "ram is currently"]):
+            return PlannedToolCall(tool_name="get_system_status", arguments={}), None
+
+        vol_fast = re.search(r"\b(?:set\s+)?(?:the\s+)?volume\s+(?:to\s+)?(\d{1,3})(?:\s*%)?$", lower)
+        if vol_fast:
+            lvl = min(100, max(0, int(vol_fast.group(1))))
+            return PlannedToolCall(tool_name="set_volume", arguments={"level": lvl}), None
+
+        if re.search(r"\bunmute(?:\s+(?:the\s+)?(?:system|volume|audio|sound))?$", lower):
+            return PlannedToolCall(tool_name="mute_volume", arguments={"mute": False}), None
+        if re.search(r"\bmute(?:\s+(?:the\s+)?(?:system|volume|audio|sound))?$", lower):
+            return PlannedToolCall(tool_name="mute_volume", arguments={"mute": True}), None
+        if any(p in lower for p in ["increase the volume", "turn up the volume", "volume up", "turn it up"]):
+            return PlannedToolCall(tool_name="adjust_volume", arguments={"delta": 10, "direction": "higher"}), None
+        if any(p in lower for p in ["decrease the volume", "lower the volume", "turn down the volume", "volume down", "turn it down"]):
+            return PlannedToolCall(tool_name="adjust_volume", arguments={"delta": -10, "direction": "lower"}), None
+
+        if lower in ["pause", "pause music", "pause the music", "stop music", "stop the music"]:
+            return PlannedToolCall(tool_name="pause_music", arguments={}), None
+        if lower in ["resume", "resume music", "resume the music", "unpause"]:
+            return PlannedToolCall(tool_name="resume_music", arguments={}), None
+        if any(p in lower for p in ["skip this song", "skip the song", "skip song", "skip track", "next song", "next track"]):
+            return PlannedToolCall(tool_name="skip_music_track", arguments={}), None
+
+        if any(p in lower for p in ["list reminders", "show reminders", "show my reminders", "my reminders"]):
+            return PlannedToolCall(tool_name="list_reminders", arguments={"status": "pending"}), None
+
+        mem_prefer_fast = re.search(r"^remember\s+that\s+i\s+prefer\s+([a-zA-Z0-9_\s\.\-]+)$", clean, re.IGNORECASE)
+        if mem_prefer_fast:
+            pref_key, pref_val = self._classify_preference(mem_prefer_fast.group(1))
+            return PlannedToolCall(
+                tool_name="store_memory",
+                arguments={"key": pref_key, "value": pref_val, "category": "preference"}
+            ), None
+
+        # Find contact & unambiguous contact call - deterministic fast-path (no LLM needed)
         find_contact_match = re.search(r"\b(?:find|search|lookup|look up)\s+(?:my\s+)?contact\s+([a-zA-Z\s]+)", clean, re.IGNORECASE)
         if find_contact_match:
             cand_name = find_contact_match.group(1).strip(" .?!'\"")
             return PlannedToolCall(tool_name="find_contact", arguments={"contact_name": cand_name}), None
+
+        call_fast = re.match(r"^(?:please\s+)?(?:call|phone|dial|make\s+a\s+call\s+to)\s+([a-zA-Z0-9\s\.\-\+]+)$", clean, re.IGNORECASE)
+        if call_fast:
+            c_name = re.sub(r"\b(please|for me|now)\b", "", call_fast.group(1), flags=re.IGNORECASE).strip(" .?!'\"")
+            if c_name and len(c_name.split()) <= 5 and " and " not in f" {c_name.lower()} ":
+                digits_count = sum(1 for ch in c_name if ch.isdigit())
+                if llm_manager.resolve_active_backend() is not None and digits_count < 7:
+                    from app.tools.contacts import find_matching_contacts
+                    if find_matching_contacts(c_name):
+                        return PlannedToolCall(tool_name="call_contact", arguments={"contact_name": c_name}), None
+                else:
+                    return PlannedToolCall(tool_name="call_contact", arguments={"contact_name": c_name}), None
 
         # Direct application launches - resolves aliases and memory preferences
         open_direct = re.match(r"^(?:open|launch|start|bring up)\s+(?:the\s+|my\s+|google\s+)?([a-zA-Z0-9\s\.\-_]+)$", clean, re.IGNORECASE)
@@ -248,23 +535,64 @@ class IntentRouter:
 
         return None, None
 
-    def _call_llm(self, user_text: str, conversation_history: List[Dict[str, str]]) -> Optional[PlannedToolCall]:
-        """Invoke configured LLM backend (Cloud BYOK or Local Ollama) with normalized function tools."""
-        messages = [{"role": "system", "content": get_system_prompt()}]
-        for msg in conversation_history[-8:]:
+    def _call_llm(
+        self,
+        user_text: str,
+        conversation_history: List[Dict[str, str]],
+        session_context: Optional[Dict[str, Any]] = None,
+        complexity: str = "standard",
+        device_id: Optional[str] = None,
+    ) -> Optional[PlannedToolCall]:
+        """Invoke configured LLM backend (Cloud BYOK or Local Ollama) with dynamically selected function tools."""
+        messages = [{
+            "role": "system",
+            "content": get_system_prompt(session_context=session_context, user_query=user_text),
+        }]
+        recent_history = list(conversation_history[-8:])
+        for msg in recent_history:
             messages.append({"role": msg["role"], "content": msg["content"]})
-        messages.append({"role": "user", "content": user_text})
+        if (
+            not recent_history
+            or recent_history[-1].get("role") != "user"
+            or (recent_history[-1].get("content") or "").strip() != (user_text or "").strip()
+        ):
+            messages.append({"role": "user", "content": user_text})
 
-        tools = tool_registry.get_openai_tools()
-        response = llm_manager.chat_completion(messages=messages, tools=tools if tools else None)
+        tools = tool_registry.select_openai_tools(
+            query=user_text,
+            session_context=session_context,
+            device_id=device_id,
+            complexity=complexity,
+        )
+        backend = llm_manager.resolve_active_backend(complexity=complexity)
+        model_tier = backend.get("tier") if backend else complexity
+        with llm_manager.complexity_tier(complexity):
+            response = llm_manager.chat_completion(
+                messages=messages,
+                tools=tools if tools else None,
+            )
 
         choice = response.choices[0].message
         if getattr(choice, "tool_calls", None):
+            if len(choice.tool_calls) > 1:
+                logger.info(f"LLM proposed {len(choice.tool_calls)} tool calls; evaluating primary call '{choice.tool_calls[0].function.name}' in single-call mode.")
             tcall = choice.tool_calls[0]
             tcall_id = getattr(tcall, "id", None) or "call_1"
             tname = tcall.function.name
             raw_args = tcall.function.arguments or "{}"
-            targs = json.loads(raw_args)
+            try:
+                targs = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                if not isinstance(targs, dict):
+                    raise json.JSONDecodeError("Arguments must be a JSON object", str(raw_args), 0)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                logger.warning(f"LLM returned malformed JSON arguments for {tname}: {raw_args!r}")
+                return PlannedToolCall(
+                    tool_name="",
+                    arguments={},
+                    direct_response=f"Boss, I received malformed parameters for '{tname}'. Please rephrase that request concisely.",
+                    routed_by_llm=True,
+                    model_tier=model_tier,
+                )
             assistant_msg = {
                 "role": "assistant",
                 "content": choice.content or "",
@@ -279,11 +607,18 @@ class IntentRouter:
                 arguments=targs,
                 routed_by_llm=True,
                 llm_tool_call_id=tcall_id,
-                raw_assistant_message=assistant_msg
+                raw_assistant_message=assistant_msg,
+                model_tier=model_tier,
             )
 
         if getattr(choice, "content", None):
-            return PlannedToolCall(tool_name="", arguments={}, direct_response=choice.content.strip(), routed_by_llm=True)
+            return PlannedToolCall(
+                tool_name="",
+                arguments={},
+                direct_response=choice.content.strip(),
+                routed_by_llm=True,
+                model_tier=model_tier,
+            )
 
         return None
 
@@ -300,12 +635,12 @@ class IntentRouter:
             return None, conv_reply
 
         # Memory storage & preferences
-        mem_prefer_match = re.search(r"remember\s+that\s+i\s+prefer\s+([a-zA-Z0-9_\s]+)", clean, re.IGNORECASE)
+        mem_prefer_match = re.search(r"remember\s+that\s+i\s+prefer\s+([a-zA-Z0-9_\s\.\-]+)", clean, re.IGNORECASE)
         if mem_prefer_match:
-            app_pref = mem_prefer_match.group(1).strip(" .?!'\"").title()
+            pref_key, pref_val = self._classify_preference(mem_prefer_match.group(1))
             return PlannedToolCall(
                 tool_name="store_memory",
-                arguments={"key": "preferred_music_app", "value": app_pref, "category": "preference"}
+                arguments={"key": pref_key, "value": pref_val, "category": "preference"}
             ), None
 
         mem_learn_match = re.search(r"remember\s+(?:that\s+)?(?:i\s+am|i'm)\s+learning\s+([a-zA-Z0-9_\s#+]+)", clean, re.IGNORECASE)
@@ -371,6 +706,11 @@ class IntentRouter:
             return PlannedToolCall(tool_name="adjust_volume", arguments={"delta": 10, "direction": "higher"}), None
 
         # Alarms, Tasks, briefings & reminders
+        mod_alarm_match = re.search(r"\b(?:change|modify|reschedule|move|update)\s+(?:the\s+|my\s+)?alarm(?:\s+to|\s+for|\s+at)\s+(.+)", clean, re.IGNORECASE)
+        if mod_alarm_match:
+            new_time = mod_alarm_match.group(1).strip(" .?!'\"")
+            return PlannedToolCall(tool_name="modify_alarm", arguments={"new_time": new_time}), None
+
         if any(p in lower for p in ["list alarms", "show my alarms", "show alarms", "my alarms", "what alarms do i have", "check alarms", "do i have any alarms"]):
             return PlannedToolCall(tool_name="list_alarms", arguments={"status": "scheduled"}), None
 
@@ -408,10 +748,24 @@ class IntentRouter:
         if comp_task_match:
             return PlannedToolCall(tool_name="complete_task", arguments={"task_id_or_title": comp_task_match.group(1).strip()}), None
 
-        del_task_match = re.search(r"(?:delete|remove|clear|drop)\s+task\s+(.+)", clean, re.IGNORECASE)
+        del_task_match = re.search(r"(?:delete|remove|clear|drop)\s+(?:the\s+|my\s+)?task\s+(.+)", clean, re.IGNORECASE)
         if del_task_match:
             task_target = del_task_match.group(1).strip(" .?!'\"")
             return PlannedToolCall(tool_name="delete_task", arguments={"task_id_or_title": task_target}), None
+
+        mod_rem_match = re.search(
+            r"\b(?:change|modify|move|reschedule|update)\s+(?:(?:that|this|the|my)\s+)?(?:(.+?)\s+)?reminder(?:\s+to|\s+for|\s+at)\s+(.+)",
+            clean,
+            re.IGNORECASE,
+        )
+        if mod_rem_match:
+            rem_ref = (mod_rem_match.group(1) or "").strip(" .?!'\"") or None
+            new_t = mod_rem_match.group(2).strip(" .?!'\"")
+            return PlannedToolCall(tool_name="modify_reminder", arguments={"new_time": new_t, "reminder_id_or_title": rem_ref}), None
+
+        del_rem_match = re.search(r"\b(?:delete|remove|cancel)\s+(?:the\s+|my\s+)?reminder\s+(.+)", clean, re.IGNORECASE)
+        if del_rem_match:
+            return PlannedToolCall(tool_name="delete_reminder", arguments={"reminder_id_or_title": del_rem_match.group(1).strip(" .?!'\"")}), None
 
         rec_remind = re.search(r"remind\s+me\s+(?:(every\s+day\s+at\s+[0-9:\sAPMapm]+|daily\s+at\s+[0-9:\sAPMapm]+|every\s+morning\s+at\s+[0-9:\sAPMapm]+))\s+to\s+(.+)", clean, re.IGNORECASE)
         if rec_remind:
@@ -419,9 +773,9 @@ class IntentRouter:
             r_title = rec_remind.group(2).strip(" .?!'\"")
             return PlannedToolCall(tool_name="create_reminder", arguments={"title": r_title, "time": r_time}), None
 
-        remind_match = re.search(r"remind\s+me\s+(?:at\s+([0-9:\sAPMapm]+)\s+)?to\s+(.+?)(?:\s+at\s+([0-9:\sAPMapm]+))?$", clean, re.IGNORECASE)
+        remind_match = re.search(r"remind\s+me\s+(?:at\s+([0-9:\sAPMapm]+)\s+)?to\s+(.+?)(?:\s+(?:at|for)\s+([0-9a-zA-Z:\s]+))?$", clean, re.IGNORECASE)
         if remind_match:
-            time_part = (remind_match.group(1) or remind_match.group(3) or "in 1 hour").strip(" .?!'\"")
+            time_part = (remind_match.group(1) or remind_match.group(3) or "").strip(" .?!'\"")
             title_part = remind_match.group(2).strip(" .?!'\"")
             return PlannedToolCall(tool_name="create_reminder", arguments={"title": title_part, "time": time_part}), None
 
@@ -435,9 +789,9 @@ class IntentRouter:
 
         if "github" in lower and any(p in lower for p in ["project", "repo", "repository", "open its"]):
             project_match = re.search(r"(?:find|open)\s+(?:my\s+)?([a-zA-Z0-9_\s]+?)(?:\s+project)?(?:'s|\s+and\s+open|\s+open|\s+its)?\s+github", clean, re.IGNORECASE)
-            proj_name = project_match.group(1).strip() if project_match else "Python"
+            proj_name = project_match.group(1).strip() if project_match else ""
             if proj_name.lower() in ["my", "the", ""]:
-                proj_name = "Python"
+                return None, "Boss, which project's GitHub repository would you like me to open?"
             return PlannedToolCall(tool_name="open_project_github", arguments={"project_name": proj_name}), None
 
         proj_open_match = re.search(r"find\s+(?:my\s+)?([a-zA-Z0-9_\s]+?)(?:\s+project)?\s+and\s+open(?:\s+it)?\s+in\s+([a-zA-Z0-9\s]+)", clean, re.IGNORECASE)
@@ -493,7 +847,7 @@ class IntentRouter:
             return PlannedToolCall(tool_name="add_contact", arguments={"name": c_name, "phone": c_phone}), None
 
         # Delete contact
-        del_contact_match = re.search(r"\b(?:delete|remove)\s+contact\s+(.+)", clean, re.IGNORECASE)
+        del_contact_match = re.search(r"\b(?:delete|remove)\s+(?:the\s+|my\s+)?contact\s+(.+)", clean, re.IGNORECASE)
         if del_contact_match:
             c_name = del_contact_match.group(1).strip(" .?!'\"")
             return PlannedToolCall(tool_name="delete_contact", arguments={"contact_name_or_id": c_name}), None
@@ -503,6 +857,9 @@ class IntentRouter:
             return PlannedToolCall(tool_name="import_contacts", arguments={}), None
 
         # Application lifecycle
+        if any(p in lower for p in ["list installed apps", "show installed apps", "what apps are installed", "list my apps", "installed applications"]):
+            return PlannedToolCall(tool_name="list_installed_apps", arguments={}), None
+
         open_app_match = re.search(r"\b(?:open|launch|start|run|bring up)\s+(?:the\s+|my\s+|google\s+)?([a-zA-Z0-9\s\.\-_]+)", clean, re.IGNORECASE)
         if open_app_match:
             candidate = open_app_match.group(1).strip(" .?!'\"")
@@ -591,6 +948,14 @@ class IntentRouter:
         # Intelligent Gmail operations
         if any(p in lower for p in ["go to gmail", "open gmail", "launch gmail", "check gmail", "view gmail"]):
             return PlannedToolCall(tool_name="open_gmail", arguments={}), None
+
+        email_search_match = re.search(
+            r"\b(?:find|search|check|get|read)\s+(?:the\s+|my\s+)?(?:latest\s+)?emails?\s+(?:from|about|regarding|matching)\s+(.+)",
+            clean,
+            re.IGNORECASE,
+        )
+        if email_search_match:
+            return PlannedToolCall(tool_name="search_emails", arguments={"query": email_search_match.group(1).strip(" .?!'\"")}), None
 
         if "recruiter" in lower or ("job" in lower and any(w in lower for w in ["email", "reply", "response", "replies", "update"])):
             return PlannedToolCall(tool_name="find_recruiter_emails", arguments={}), None

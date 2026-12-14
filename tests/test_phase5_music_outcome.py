@@ -5,9 +5,10 @@ from unittest.mock import patch, MagicMock
 from app.agent.agent import DadusAgent
 from app.tools.music import PlayMusicTool, YouTubeResolver
 
-@patch("app.tools.music.launch_browser_url")
-def test_youtube_play_direct_video_launch(mock_launch):
-    """Verify playing a song on YouTube launches the actual video watch URL, not a generic search page."""
+@patch("app.tools.music.is_system_audio_rendering", return_value=True)
+@patch("app.tools.music.launch_browser_url", return_value=True)
+def test_youtube_play_direct_video_launch(mock_launch, mock_audio):
+    """Verify playing a song on YouTube launches the actual video watch URL and marks VERIFIED only when audio renders."""
     tool = PlayMusicTool()
     res = tool.execute(song="Believer", application="YouTube")
 
@@ -15,6 +16,7 @@ def test_youtube_play_direct_video_launch(mock_launch):
     assert "Playing Believer on YouTube, Boss." in res.message
     assert res.data["application"] == "YouTube"
     assert res.data["verified"] is True
+    assert res.execution_status.value == "VERIFIED"
     # Verify the URL is a direct video watch URL
     assert "youtube.com/watch?v=" in res.data["url"]
     mock_launch.assert_called_once()

@@ -1,16 +1,83 @@
 """Configuration module for DADUS."""
 import os
+import sys
 from pathlib import Path
 from typing import List, Optional
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-BASE_DIR = Path(__file__).resolve().parent.parent.parent
+IS_FROZEN: bool = bool(getattr(sys, "frozen", False))
+BUNDLE_DIR: Path = (
+    Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+    if IS_FROZEN
+    else Path(__file__).resolve().parent.parent.parent
+)
+EXE_DIR: Path = Path(sys.executable).resolve().parent if IS_FROZEN else BUNDLE_DIR
+BASE_DIR: Path = BUNDLE_DIR
+
+
+def _resolve_user_data_root() -> Path:
+    """Resolve writable user data root (isolated AppData in installed EXE, portable folder if .portable exists, BASE_DIR in dev)."""
+    override = os.environ.get("DADUS_HOME", "").strip()
+    if override:
+        return Path(override)
+    if not IS_FROZEN:
+        return BASE_DIR
+    if (EXE_DIR / ".portable").exists():
+        return EXE_DIR
+    local_app_data = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    return Path(local_app_data) / "DADUS AI"
+
+
+USER_DATA_ROOT: Path = _resolve_user_data_root()
+
+
+def _bootstrap_frozen_first_run_env() -> Path:
+    """Create a non-secret starter .env inside writable USER_DATA_ROOT on first frozen launch."""
+    env_path = USER_DATA_ROOT / ".env"
+    if IS_FROZEN and not env_path.exists():
+        try:
+            USER_DATA_ROOT.mkdir(parents=True, exist_ok=True)
+            starter = (
+                "# DADUS AI - User Configuration (Stored locally in AppData)\n"
+                "# Configure your optional API keys below or inside Settings -> AI Brain.\n"
+                "PRODUCT_NAME=DADUS\n"
+                "ASSISTANT_NAME=Dadus\n"
+                "WAKE_PHRASE=\"Hey Dadus\"\n"
+                "USER_TITLE=boss\n"
+                "ENVIRONMENT=production\n"
+                "\n"
+                "# Optional Cloud / Local LLM Provider (leave OPENAI_API_KEY empty for offline/deterministic mode)\n"
+                "OPENAI_API_KEY=\n"
+                "OPENAI_BASE_URL=https://api.openai.com/v1\n"
+                "LLM_MODEL=gpt-4o-mini\n"
+                "LLM_TEMPERATURE=0.2\n"
+                "\n"
+                "# Speech-to-Text & Text-to-Speech\n"
+                "STT_PROVIDER=deepgram\n"
+                "DEEPGRAM_API_KEY=\n"
+                "TTS_PROVIDER=sapi\n"
+                "TTS_ENABLED=true\n"
+                "\n"
+                "# Localhost-only API binding\n"
+                "API_HOST=127.0.0.1\n"
+                "API_PORT=8000\n"
+                "LOG_LEVEL=INFO\n"
+            )
+            env_path.write_text(starter, encoding="utf-8")
+        except Exception:
+            pass
+    return env_path
+
+
+_ACTIVE_ENV_FILE: Path = _bootstrap_frozen_first_run_env()
+_DEFAULT_DB_PATH = (USER_DATA_ROOT / "data" / "dadus.db").as_posix() if IS_FROZEN else str(USER_DATA_ROOT / "data" / "dadus.db")
+
 
 class Settings(BaseSettings):
     """Centralized configuration for DADUS personal assistant."""
     model_config = SettingsConfigDict(
-        env_file=str(BASE_DIR / ".env"),
+        env_file=str(_ACTIVE_ENV_FILE),
         env_file_encoding="utf-8",
         extra="ignore"
     )
@@ -22,15 +89,17 @@ class Settings(BaseSettings):
     USER_TITLE: str = "boss"
 
     # Environment & Paths
-    ENVIRONMENT: str = Field(default="development", description="Environment mode (development/production/testing)")
-    DATA_DIR: Path = Field(default=BASE_DIR / "data")
-    LOG_DIR: Path = Field(default=BASE_DIR / "logs")
-    DATABASE_URL: str = Field(default=f"sqlite:///{BASE_DIR / 'data' / 'dadus.db'}")
+    ENVIRONMENT: str = Field(default="production" if IS_FROZEN else "development", description="Environment mode (development/production/testing)")
+    DATA_DIR: Path = Field(default=USER_DATA_ROOT / "data")
+    LOG_DIR: Path = Field(default=USER_DATA_ROOT / "logs")
+    DATABASE_URL: str = Field(default=f"sqlite:///{_DEFAULT_DB_PATH}")
 
     # LLM Settings (OpenAI-compatible)
     OPENAI_API_KEY: Optional[str] = Field(default=None, description="API Key for OpenAI or OpenAI-compatible provider")
     OPENAI_BASE_URL: str = Field(default="https://api.openai.com/v1", description="Base URL for OpenAI-compatible endpoint")
     LLM_MODEL: str = Field(default="gpt-4o-mini", description="Model name for reasoning and tool selection")
+    LLM_FAST_MODEL: Optional[str] = Field(default=None, description="Optional cheaper/faster model for lightweight reasoning")
+    LLM_COMPLEX_MODEL: Optional[str] = Field(default=None, description="Optional higher-capability model for complex reasoning")
     LLM_TEMPERATURE: float = Field(default=0.2, ge=0.0, le=1.0)
     LLM_TIMEOUT_SECONDS: int = Field(default=30)
 
@@ -53,6 +122,14 @@ class Settings(BaseSettings):
     WAKEWORD_PROVIDER: str = Field(default="keyword", description="Wake-word engine: keyword, mock")
     WAKEWORD_SENSITIVITY: float = Field(default=0.5)
 
+    # Agent & Cognitive Executive Controls
+    ENABLE_RESUMABLE_EXECUTIVE: bool = Field(
+        default=False,
+        description="Route eligible complex multi-step & ReAct workflows through resumable CognitiveExecutive",
+    )
+    EXECUTIVE_MAX_STEPS: int = Field(default=8, ge=1, le=20)
+    EXECUTIVE_MAX_RETRIES_PER_STEP: int = Field(default=1, ge=0, le=3)
+
     # Security & Permission Settings
     REQUIRE_CONFIRMATIONS: bool = Field(default=True, description="Strictly enforce confirmation on sensitive tools")
     CONFIRMATION_TIMEOUT_SECONDS: int = Field(default=60)
@@ -60,7 +137,7 @@ class Settings(BaseSettings):
         str(Path.home() / "Desktop"),
         str(Path.home() / "Documents"),
         str(Path.home() / "Downloads"),
-        str(BASE_DIR)
+        str(USER_DATA_ROOT)
     ])
 
     # API & UI Server
@@ -77,7 +154,7 @@ class Settings(BaseSettings):
 
     # Logging
     LOG_LEVEL: str = Field(default="INFO")
-    LOG_FILE: str = Field(default=str(BASE_DIR / "logs" / "dadus.log"))
+    LOG_FILE: str = Field(default=str(USER_DATA_ROOT / "logs" / "dadus.log"))
 
     def ensure_directories(self) -> None:
         """Ensure required data and log directories exist."""

@@ -37,14 +37,16 @@ def clean_devices_db():
 
 
 # ==========================================
-# 1. DeviceManager Auto-Enrollment Logic
+# 1. DeviceManager Authorized Pairing Logic
 # ==========================================
 def test_device_manager_new_auto_enrollment():
     dm = DeviceManager()
+    code_info = dm.create_pairing_code(ttl_seconds=300, role="companion")
     dev, token, is_new = dm.auto_enroll_device(
         name="Abhinav's Galaxy S24",
         device_type=DeviceType.ANDROID_MOBILE,
-        capabilities=[DeviceCapability.AUDIO_PLAYBACK, DeviceCapability.MICROPHONE]
+        capabilities=[DeviceCapability.AUDIO_PLAYBACK, DeviceCapability.MICROPHONE],
+        pairing_code=code_info["pairing_code"]
     )
 
     assert is_new is True
@@ -62,9 +64,11 @@ def test_device_manager_new_auto_enrollment():
 
 def test_device_manager_idempotent_re_enrollment():
     dm = DeviceManager()
+    code_info = dm.create_pairing_code(ttl_seconds=300, role="companion")
     dev1, token1, is_new1 = dm.auto_enroll_device(
         name="Living Room Tablet",
-        device_type=DeviceType.ANDROID_MOBILE
+        device_type=DeviceType.ANDROID_MOBILE,
+        pairing_code=code_info["pairing_code"]
     )
     assert is_new1 is True
 
@@ -85,10 +89,26 @@ def test_device_manager_idempotent_re_enrollment():
 # 2. REST API Endpoints
 # ==========================================
 def test_api_auto_enroll_endpoint():
+    owner_secret = device_manager.get_or_create_hub_secret()
+    owner_headers = {"Authorization": f"Bearer {owner_secret}"}
+
+    # Unauthenticated auto-enroll without pairing code must be rejected
+    unauth_res = client.post("/api/devices/auto-enroll", json={
+        "device_name": "Rogue LAN Device",
+        "device_type": "android_mobile"
+    })
+    assert unauth_res.status_code == 401
+
+    # Owner issues single-use pairing code
+    code_res = client.post("/api/devices/pairing-code", json={"ttl_seconds": 300}, headers=owner_headers)
+    assert code_res.status_code == 200
+    pairing_code = code_res.json()["pairing_code"]
+
     payload = {
         "device_name": "Workstation Companion (Pixel 8)",
         "device_type": "android_mobile",
-        "capabilities": ["audio_playback", "microphone", "local_app_execution"]
+        "capabilities": ["audio_playback", "microphone", "local_app_execution"],
+        "pairing_code": pairing_code
     }
     res = client.post("/api/devices/auto-enroll", json=payload)
     assert res.status_code == 200
@@ -114,7 +134,8 @@ def test_api_verify_rejects_invalid_token():
 
 
 def test_api_list_devices_endpoint():
-    res = client.get("/api/devices")
+    owner_secret = device_manager.get_or_create_hub_secret()
+    res = client.get("/api/devices", headers={"Authorization": f"Bearer {owner_secret}"})
     assert res.status_code == 200
     data = res.json()
     assert "count" in data

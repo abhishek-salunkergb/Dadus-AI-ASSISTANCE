@@ -1,11 +1,12 @@
 """Camera launching and media recording tools for DADUS.
 Interacts with the real operating-system camera application and hardware.
 """
+import sys
 import logging
 from typing import Optional
 from pydantic import BaseModel, Field
 
-from app.tools.base import BaseTool, ToolResult
+from app.tools.base import BaseTool, ToolResult, ExecutionStatus
 from app.security.permissions import PermissionLevel, permission_manager
 from app.platform import platform_adapter
 
@@ -39,15 +40,19 @@ class OpenCameraTool(BaseTool):
             return ToolResult(
                 tool_name=self.name,
                 success=True,
-                message=f"Opening the Camera for {mode_desc}, Boss.",
-                data={"mode": mode, "launched": True}
+                execution_status=ExecutionStatus.STARTED,
+                message=f"Launched the Camera for {mode_desc}, Boss (live capture/recording cannot be verified externally).",
+                data={"mode": mode, "launched": True, "verified": False}
             )
         else:
+            from app.platform.adb_bridge import adb_bridge
+            unsupported = sys.platform != "win32" and not adb_bridge.detect_connected_devices()
             return ToolResult(
                 tool_name=self.name,
                 success=False,
-                message="Boss, I could not launch the camera application on this device.",
-                error="CAMERA_LAUNCH_FAILED"
+                execution_status=ExecutionStatus.UNSUPPORTED if unsupported else ExecutionStatus.FAILED,
+                message="Boss, camera launching is unsupported on this platform without an attached device." if unsupported else "Boss, I could not launch the camera application on this device.",
+                error="UNSUPPORTED_CAMERA_PLATFORM" if unsupported else "CAMERA_LAUNCH_FAILED"
             )
 
 
@@ -77,14 +82,18 @@ class RecordVideoTool(BaseTool):
             return ToolResult(
                 tool_name=self.name,
                 success=True,
-                message="Opening the Camera in video mode, Boss.",
-                data={"mode": "video", "launched": True}
+                execution_status=ExecutionStatus.STARTED,
+                message="Opened the Camera in video mode, Boss (recording must be started in the app and cannot be externally verified).",
+                data={"mode": "video", "launched": True, "verified": False}
             )
         else:
+            from app.platform.adb_bridge import adb_bridge
+            unsupported = sys.platform != "win32" and not adb_bridge.detect_connected_devices()
             return ToolResult(
                 tool_name=self.name,
                 success=False,
-                message="Boss, unable to launch the video recorder on this device.",
-                error="VIDEO_RECORDER_FAILED"
+                execution_status=ExecutionStatus.UNSUPPORTED if unsupported else ExecutionStatus.FAILED,
+                message="Boss, video recording launch is unsupported on this platform without an attached device." if unsupported else "Boss, unable to launch the video recorder on this device.",
+                error="UNSUPPORTED_VIDEO_PLATFORM" if unsupported else "VIDEO_RECORDER_FAILED"
             )
 

@@ -16,8 +16,13 @@ from app.tools.registry import tool_registry
 from app.tools.system import LockDeviceTool, ToggleBluetoothTool, TakeScreenshotTool
 from app.tools.apps import OpenAppTool, CloseAppTool
 from app.api.server import app
+from app.devices.device_manager import device_manager
 
 client = TestClient(app)
+
+
+def _owner_headers():
+    return {"Authorization": f"Bearer {device_manager.get_or_create_hub_secret()}"}
 
 
 def test_permission_manager_toggle_and_persistence(tmp_path):
@@ -135,15 +140,19 @@ def test_bluetooth_toggle_tool_and_voice_routing():
     assert tcall_off.tool_name == "toggle_bluetooth"
     assert tcall_off.arguments.get("enable") is False
 
-    # Tool execution test
-    with patch("os.startfile") as mock_startfile:
+    # Tool execution test (verified radio state transition via WinRT helper)
+    states = iter(["Off", "On", "On", "Off"])
+    with patch("app.tools.system._query_bluetooth_radio_state", side_effect=lambda: (next(states), None)), \
+         patch("app.tools.system._set_bluetooth_radio_state", return_value=(True, None)):
         tool = ToggleBluetoothTool()
         res_on = tool.execute(enable=True)
         assert res_on.success is True
+        assert res_on.execution_status.value == "VERIFIED"
         assert "Turned on Bluetooth" in res_on.message
 
         res_off = tool.execute(enable=False)
         assert res_off.success is True
+        assert res_off.execution_status.value == "VERIFIED"
         assert "Turned off Bluetooth" in res_off.message
 
 
@@ -192,8 +201,9 @@ def test_context_follow_up_close_app():
 
 def test_api_permissions_get_and_post():
     """Test REST API endpoints for querying and updating capability permissions."""
+    headers = _owner_headers()
     # 1. GET /api/system/permissions
-    get_res = client.get("/api/system/permissions")
+    get_res = client.get("/api/system/permissions", headers=headers)
     assert get_res.status_code == 200
     data = get_res.json()
     assert "device_lock" in data
@@ -201,11 +211,11 @@ def test_api_permissions_get_and_post():
     assert "enabled" in data["device_lock"]
 
     # 2. POST /api/system/permissions toggle device_lock to False
-    post_res = client.post("/api/system/permissions", json={"permission": "device_lock", "enabled": False})
+    post_res = client.post("/api/system/permissions", json={"permission": "device_lock", "enabled": False}, headers=headers)
     assert post_res.status_code == 200
     assert permission_manager.is_permitted("device_lock") is False
 
     # 3. POST /api/system/permissions toggle back to True
-    client.post("/api/system/permissions", json={"permission": "device_lock", "enabled": True})
+    client.post("/api/system/permissions", json={"permission": "device_lock", "enabled": True}, headers=headers)
     assert permission_manager.is_permitted("device_lock") is True
 

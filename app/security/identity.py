@@ -38,25 +38,33 @@ class IdentityManager:
     def verify_speaker(self, audio_data: Optional[bytes] = None) -> Dict[str, Any]:
         """
         Verify speaker identity based on audio sample.
-        Provides a clean integration hook for speaker embedding models (e.g. ECAPA-TDNN / Resemblyzer).
-        Always adheres to the security principle: voice identity is an additional signal
-        and is never used to bypass Windows authentication.
+        No speaker-embedding model is currently configured, so this method NEVER fabricates
+        a verified=True result. Sensitive operations must rely on explicit OS/UI confirmation.
         """
-        if not audio_data or not self._primary_user.voiceprint_enrolled:
-            # When voiceprint is not enrolled yet, trust active authenticated local session
+        if not audio_data:
             return {
-                "verified": True,
-                "confidence": 1.0,
-                "user": self._primary_user,
-                "note": "Default local session active"
+                "verified": False,
+                "confidence": 0.0,
+                "status": "NO_AUDIO",
+                "user": None,
+                "note": "No audio sample provided for speaker verification."
             }
 
-        # Placeholder for external speaker verification model
+        if not self._primary_user.voiceprint_enrolled:
+            return {
+                "verified": False,
+                "confidence": 0.0,
+                "status": "NOT_CONFIGURED",
+                "user": None,
+                "note": "No voiceprint is enrolled; speaker verification is not configured."
+            }
+
         return {
-            "verified": True,
-            "confidence": 0.95,
-            "user": self._primary_user,
-            "note": "Speaker verified"
+            "verified": False,
+            "confidence": 0.0,
+            "status": "UNSUPPORTED",
+            "user": None,
+            "note": "No speaker-verification model is installed; cannot authorize via voiceprint."
         }
 
 identity_manager = IdentityManager()

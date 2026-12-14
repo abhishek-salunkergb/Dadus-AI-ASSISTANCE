@@ -51,7 +51,7 @@ flowchart TD
   - **TTS:** Windows native `SAPI.SpVoice` for zero-latency, offline text-to-speech without cloud API fees.
   - **STT:** Local speech recognition with background ambient noise calibration and conversational pause thresholding.
   - **Wake Word:** Background detection for `"Hey Dadus"` with audio ducking and lock-screen awareness.
-- **Model Context Protocol (MCP) Server:** Fully compliant JSON-RPC 2.0 MCP server exposing tools over stdio and HTTP.
+- **Model Context Protocol (MCP) Server & Permissions:** Fully compliant JSON-RPC 2.0 MCP server exposing **61 registered tools** over stdio and HTTP, governed by **17 granular capability toggles** and a permanent code-level financial transaction prohibition.
 
 ---
 
@@ -157,8 +157,8 @@ Edit `.env` to configure assistant behavior:
 | `LLM_MODEL` | `gpt-4o-mini` | Target language model name. |
 | `TTS_PROVIDER` | `sapi` | Text-to-speech backend (`sapi` for local Windows, `openai` for cloud). |
 | `TTS_ENABLED` | `true` | Enable or disable voice synthesis output. |
-| `STT_PROVIDER` | `speech_recognition` | Speech recognition provider. |
-| `WAKE_PHRASE` | `hey dadus` | Trigger phrase for background voice detection. |
+| `STT_PROVIDER` | `deepgram` | Speech recognition provider (`deepgram`, `whisper`, `speech_recognition`, `mock`). |
+| `WAKE_PHRASE` | `"Hey Dadus"` | Trigger phrase for background voice detection. |
 | `DATA_DIR` | `./data` | Directory for SQLite database, logs, and temporary files. |
 
 > **Offline Operation:** If `OPENAI_API_KEY` is not provided or set to a placeholder, DADUS automatically runs using its internal heuristic parser and local Windows voice engine with zero external dependencies.
@@ -175,11 +175,11 @@ start_dadus.bat
 This verifies your environment, activates your Python virtual environment, checks core dependencies, and launches the DADUS Web Dashboard on `http://127.0.0.1:8000`.
 
 ### 1. Web Dashboard (Default)
-Starts the FastAPI server and opens the web control panel in your default browser:
+Starts the FastAPI server, background reminder/alarm daemons, always-on voice service, and opens the dashboard:
 ```powershell
 python run.py
 ```
-Default URL: `http://127.0.0.1:8000`
+Default URL: `http://127.0.0.1:8000` (dedicated desktop window via `python run.py --window`, system tray daemon via `python run.py --tray`).
 
 ### 2. Continuous Voice Daemon
 Runs the background listener for wake-word activation (`"Hey Dadus"`):
@@ -201,6 +201,37 @@ python -m app.mcp.server
 
 ---
 
+## Authentication, Device Pairing & WebSockets
+
+DADUS enforces fail-closed authentication across all REST endpoints (including `127.0.0.1`) and WebSocket streams:
+
+1. **Installation Owner Hub Secret (`data/.hub_secret`):** Generated automatically as a 32-byte CSPRNG secret with restricted permissions (`0o600` POSIX + Windows `icacls` current-user-only NTFS ACL enforced on creation and access).
+2. **Browser / Console Access:** Open the **Devices** panel (or enter credentials when prompted) and paste either a single-use **Pairing Code** or the local **Owner Hub Secret**. The browser exchanges it via `POST /api/devices/auto-enroll` for a dedicated, rotatable, revocable `device_id` + `auth_token` stored as SHA-256 at rest (never retaining the master secret in `localStorage`).
+3. **Companion Pairing:** Owner sessions issue short-lived single-use 8-character pairing codes (`POST /api/devices/pairing-code`). Repeated invalid attempts trigger SQLite-persisted per-IP rate limiting (`HTTP 429`). Companion tokens are denied owner-only admin and host-control routes (`HTTP 403`) and restricted by device capabilities.
+4. **Single-Use WebSocket Tickets:** Clients call `POST /api/ws-ticket` with Bearer auth and connect to `/ws/voice-state?ticket=<ticket>&device_id=<id>`. Reusable tokens in WebSocket URL query strings are rejected (`1008`). Tickets are stored hashed in-memory; deploy with a single ASGI worker (`workers=1`).
+5. **Revocation & Token Rotation:** `POST /api/devices/{device_id}/revoke` (or `DELETE /api/devices/{device_id}`) immediately invalidates persisted credentials and closes active WebSockets for that device; `POST /api/devices/{device_id}/rotate-token` issues a fresh token.
+
+---
+
+## LLM Providers & Audio Setup
+
+- **LLM Providers (Settings → AI Brain or `POST /api/settings/llm`):** Supports **Smart Auto** (local Ollama on `http://localhost:11434/v1` with deterministic fallback), **Google Gemini**, **Groq**, **OpenAI**, **OpenRouter**, **Ollama**, and **Custom** OpenAI-compatible endpoints. API keys are encrypted at rest via Windows DPAPI.
+- **Microphone & Speakers:** Configure default Windows input/output devices before launching `--voice`. Adjust `STT_PROVIDER` (`deepgram` with `DEEPGRAM_API_KEY`, `whisper`, or local `speech_recognition`), `STT_LANGUAGE` (e.g., `en-US`, `en-IN`), and `TTS_PROVIDER` (`sapi` native offline Windows TTS, `pyttsx3`, or `openai`).
+
+---
+
+## Health Checks, Safe Shutdown & Troubleshooting
+
+- **Public Readiness Check:** `GET http://127.0.0.1:8000/api/health` (or `GET /api/status` for minimal readiness; full tool/state info requires `Authorization: Bearer <token>`).
+- **Safe Shutdown:** Press `Ctrl+C` in the terminal (or **Exit** from the System Tray menu) so background voice, reminder, alarm, discovery, and Win32 single-instance mutex resources release cleanly.
+- **Troubleshooting:**
+  - `401 Unauthorized` on local calls: supply a paired device token or Owner Hub Secret in `Authorization: Bearer <token>`.
+  - `403 Forbidden` on `/api/settings/*`, `/api/system/*`, or `/api/devices/pairing-code`: these endpoints require `owner` role credentials rather than a `companion` token.
+  - `429 Too Many Requests` on pairing: wait 60 seconds after failed pairing attempts before retrying.
+  - Microphone/Wake-word unresponsive: verify Windows microphone privacy permissions and default recording device, or trigger active listening manually with `Alt+Shift+D` / `POST /api/voice/listen`.
+
+---
+
 ## Security Architecture
 
 DADUS implements strict programmatic boundaries to ensure system safety:
@@ -208,30 +239,26 @@ DADUS implements strict programmatic boundaries to ensure system safety:
 1. **Three-Tier Permission Enforcement:**
    - Evaluated before tool execution in `app/security/permissions.py`.
    - Tool execution metadata defines whether an action is `SAFE`, `CONFIRMATION_REQUIRED`, or `RESTRICTED`.
-2. **Workstation Lock Detection:**
-   - Uses the Windows `User32` API to check workstation lock state.
-   - Restricts desktop-modifying tools when the workstation is locked.
+2. **Workstation Lock Detection & Session-Scoped Confirmations:**
+   - Uses the Windows `User32` API to check workstation lock state and isolates pending confirmations by `(session_id, device_id)` with single-use atomic resolution.
 3. **Sensitive Data Redaction:**
-   - Audit logging automatically masks API keys, auth tokens, and credentials before writing to persistent storage.
+   - Audit logging automatically masks API keys, Bearer tokens, and credentials before writing to persistent storage.
 
 ---
 
 ## Testing
 
-The test suite validates agent intent routing, safety barriers, SQLite persistence, and Windows system integrations:
+Run the full automated test suite:
 
 ```powershell
-pytest -v
+pytest -q
 ```
 
-The automated test suite covers:
-- Intent classification and tool parameter extraction.
-- Disambiguation workflows and user preference learning.
-- Two-phase confirmation handling for destructive actions.
-- Hardcoded credential query rejection and security policy enforcement.
-- Hardware audio volume adjustments, muting, and ducking.
-- Model Context Protocol (MCP) JSON-RPC protocol compliance.
-- FastAPI REST endpoints and database models.
+Targeted security and Phase 2 hardening suites:
+
+```powershell
+pytest tests/test_phase1_security_and_concurrency.py tests/test_phase2_features_and_hardening.py -v
+```
 
 ---
 

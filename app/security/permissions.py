@@ -6,6 +6,7 @@ from enum import Enum
 from typing import Dict, Any, Tuple, Optional
 from pathlib import Path
 import json
+import os
 import re
 import logging
 from app.config.settings import settings
@@ -153,29 +154,37 @@ TOOL_TO_CAPABILITY: Dict[str, str] = {
     "open_app": Capability.APP_CONTROL.value,
     "close_app": Capability.APP_CONTROL.value,
     "list_installed_apps": Capability.APP_CONTROL.value,
+    "play_music": Capability.APP_CONTROL.value,
+    "pause_music": Capability.SYSTEM_CONTROLS.value,
+    "resume_music": Capability.SYSTEM_CONTROLS.value,
+    "skip_music_track": Capability.SYSTEM_CONTROLS.value,
     
     # Browser automation
     "open_browser": Capability.BROWSER_AUTOMATION.value,
     "search_web": Capability.BROWSER_AUTOMATION.value,
     "search_youtube": Capability.BROWSER_AUTOMATION.value,
+    "open_project_github": Capability.BROWSER_AUTOMATION.value,
     
-    # File access
+    # File & Project access
     "search_files": Capability.FILE_ACCESS.value,
-    "read_file": Capability.FILE_ACCESS.value,
-    "list_files": Capability.FILE_ACCESS.value,
+    "open_folder": Capability.FILE_ACCESS.value,
+    "find_project_and_open": Capability.FILE_ACCESS.value,
+    "save_workstation_state": Capability.FILE_ACCESS.value,
+    "restore_workstation_state": Capability.FILE_ACCESS.value,
     
-    # File deletion (also requires confirmation)
+    # File & Log deletion (also requires confirmation)
     "delete_file_or_folder": Capability.FILE_DELETION.value,
-    "remove_directory": Capability.FILE_DELETION.value,
     "clean_logs": Capability.FILE_DELETION.value,
     
-    # System controls
+    # System controls & memory/status utilities
     "set_volume": Capability.SYSTEM_CONTROLS.value,
     "mute_volume": Capability.SYSTEM_CONTROLS.value,
     "adjust_volume": Capability.SYSTEM_CONTROLS.value,
-    "shutdown_system": Capability.SYSTEM_CONTROLS.value,
-    "restart_system": Capability.SYSTEM_CONTROLS.value,
     "toggle_bluetooth": Capability.SYSTEM_CONTROLS.value,
+    "get_current_time": Capability.SYSTEM_CONTROLS.value,
+    "get_system_status": Capability.SYSTEM_CONTROLS.value,
+    "store_memory": Capability.SYSTEM_CONTROLS.value,
+    "forget_memory": Capability.SYSTEM_CONTROLS.value,
     
     # Screenshots
     "take_screenshot": Capability.SCREEN_CAPTURE.value,
@@ -187,6 +196,7 @@ TOOL_TO_CAPABILITY: Dict[str, str] = {
     "show_recent_photos": Capability.PHOTOS_GALLERY.value,
 
     # Contacts & Calling
+    "find_contact": Capability.CONTACTS_ACCESS.value,
     "call_contact": Capability.PHONE_CALLING.value,
     "message_contact": Capability.CONTACTS_ACCESS.value,
     "list_contacts": Capability.CONTACTS_ACCESS.value,
@@ -197,14 +207,28 @@ TOOL_TO_CAPABILITY: Dict[str, str] = {
     # Gmail Account vs Browser
     "find_recruiter_emails": Capability.GMAIL_ACCOUNT.value,
     "read_latest_email": Capability.GMAIL_ACCOUNT.value,
+    "search_emails": Capability.GMAIL_ACCOUNT.value,
     "draft_email": Capability.GMAIL_ACCOUNT.value,
     "send_email": Capability.GMAIL_ACCOUNT.value,
     "open_email_thread": Capability.BROWSER_AUTOMATION.value,
     "open_gmail": Capability.BROWSER_AUTOMATION.value,
 
-    # Calendar & Schedule
+    # Calendar, Schedule, Alarms, Reminders, Tasks & Daily Briefing
     "get_today_schedule": Capability.CALENDAR_ACCESS.value,
     "create_schedule_item": Capability.CALENDAR_ACCESS.value,
+    "set_alarm": Capability.CALENDAR_ACCESS.value,
+    "list_alarms": Capability.CALENDAR_ACCESS.value,
+    "cancel_alarm": Capability.CALENDAR_ACCESS.value,
+    "modify_alarm": Capability.CALENDAR_ACCESS.value,
+    "create_reminder": Capability.CALENDAR_ACCESS.value,
+    "list_reminders": Capability.CALENDAR_ACCESS.value,
+    "modify_reminder": Capability.CALENDAR_ACCESS.value,
+    "delete_reminder": Capability.CALENDAR_ACCESS.value,
+    "create_task": Capability.CALENDAR_ACCESS.value,
+    "list_tasks": Capability.CALENDAR_ACCESS.value,
+    "complete_task": Capability.CALENDAR_ACCESS.value,
+    "delete_task": Capability.CALENDAR_ACCESS.value,
+    "get_daily_briefing": Capability.CALENDAR_ACCESS.value,
 }
 
 
@@ -364,8 +388,13 @@ class SecurityInspector:
     def is_query_restricted(query: str) -> Tuple[bool, Optional[str]]:
         """
         Check if a user query or tool argument is requesting restricted data
-        such as passwords, banking credentials, or OS bypasses.
+        such as passwords, banking credentials, OS bypasses, or prohibited financial actions.
         """
+        from app.security.financial_guard import is_financial_transaction_text
+        is_fin, fin_reason = is_financial_transaction_text(query)
+        if is_fin:
+            return True, fin_reason
+
         lower = query.lower()
 
         # Check standard restricted credentials and bypass patterns
@@ -397,12 +426,19 @@ class SecurityInspector:
     def evaluate_tool_permission(
         tool_name: str,
         base_level: PermissionLevel,
-        arguments: Dict[str, Any]
+        arguments: Dict[str, Any],
+        user_input: str = "",
     ) -> Tuple[PermissionLevel, Optional[str]]:
         """
         Evaluate effective permission level for a given tool and arguments.
         Enforces granular capability permissions and risk levels.
         """
+        # 0. Permanent financial-action policy overrides every tool and permission tier
+        from app.security.financial_guard import inspect_tool_call_financial_policy
+        is_fin, fin_reason = inspect_tool_call_financial_policy(tool_name, arguments, user_input=user_input)
+        if is_fin:
+            return PermissionLevel.RESTRICTED, fin_reason
+
         # 1. Granular user capability permission check (e.g. Device Lock toggle in UI)
         is_cap_allowed, cap_reason = permission_manager.check_tool_capability(tool_name)
         if not is_cap_allowed:
@@ -412,24 +448,116 @@ class SecurityInspector:
         if base_level == PermissionLevel.RESTRICTED:
             return PermissionLevel.RESTRICTED, "This tool is permanently restricted for safety."
 
-        # 3. Scan all string arguments for restricted credential requests or unlock bypasses
-        for key, val in arguments.items():
-            if isinstance(val, str):
-                is_restricted, reason = SecurityInspector.is_query_restricted(val)
-                if is_restricted:
-                    return PermissionLevel.RESTRICTED, reason
+        # 3. Scan user_input and recursively all string values in arguments for restricted credential/bypass requests
+        def _iter_arg_strings(obj: Any):
+            if isinstance(obj, str):
+                yield obj
+            elif isinstance(obj, dict):
+                for v in obj.values():
+                    yield from _iter_arg_strings(v)
+            elif isinstance(obj, (list, tuple, set)):
+                for item in obj:
+                    yield from _iter_arg_strings(item)
 
-        # 4. Extra checks for file deletions
-        if tool_name in ["delete_file_or_folder", "remove_directory"]:
-            target_path = str(arguments.get("path", "")).lower()
-            # Protect Windows system folders permanently
-            critical_paths = ["c:\\windows", "c:\\program files", "c:\\program files (x86)", "system32"]
-            if any(crit in target_path for crit in critical_paths):
-                return PermissionLevel.RESTRICTED, "Boss, deleting system files or OS directories is forbidden."
+        if user_input:
+            is_restricted_in, reason_in = SecurityInspector.is_query_restricted(user_input)
+            if is_restricted_in:
+                return PermissionLevel.RESTRICTED, reason_in
+
+        for val in _iter_arg_strings(arguments):
+            is_restricted, reason = SecurityInspector.is_query_restricted(val)
+            if is_restricted:
+                return PermissionLevel.RESTRICTED, reason
+
+        # 4. Extra checks for file deletions (canonical resolved path + descendants + separator/case normalization)
+        if tool_name == "delete_file_or_folder":
+            raw_target = str(arguments.get("path", ""))
+            is_protected, reason = is_protected_deletion_path(raw_target)
+            if is_protected:
+                return PermissionLevel.RESTRICTED, reason
             return PermissionLevel.CONFIRMATION_REQUIRED, "Deletion of files or folders requires your explicit confirmation."
 
-        # 5. Extra checks for system power operations
-        if tool_name in ["shutdown_system", "restart_system"]:
-            return PermissionLevel.CONFIRMATION_REQUIRED, "Shutting down or restarting your computer requires confirmation."
+        # 5. Extra checks for individual deletions & bulk alarm cancellation
+        if tool_name in ["delete_task", "delete_reminder"]:
+            return PermissionLevel.CONFIRMATION_REQUIRED, f"Deleting that {tool_name.split('_')[1]} requires your confirmation."
+
+        if tool_name == "cancel_alarm" and bool(arguments.get("cancel_all")):
+            return PermissionLevel.CONFIRMATION_REQUIRED, "Boss, this will cancel ALL scheduled alarms. Should I continue?"
 
         return base_level, None
+
+
+def is_path_within(candidate: Path, root: Path) -> bool:
+    """Return True if candidate canonically resolves to root or a descendant of root."""
+    try:
+        resolved_cand = candidate.resolve()
+        resolved_root = root.resolve()
+        return resolved_cand == resolved_root or resolved_cand.is_relative_to(resolved_root)
+    except Exception:
+        return False
+
+
+def is_protected_deletion_path(raw_path: str) -> Tuple[bool, Optional[str]]:
+    """Canonical path check preventing deletion of OS roots, nested system files, junctions, or workspace/home roots."""
+    clean_raw = (raw_path or "").strip()
+    if not clean_raw or "\x00" in clean_raw:
+        return True, "Boss, deleting an empty or invalid path is forbidden."
+
+    normalized_sep = clean_raw.replace("/", "\\").lower()
+    raw_lower_tokens = (
+        "c:\\windows",
+        "c:\\program files",
+        "c:\\program files (x86)",
+        "c:\\programdata",
+    )
+    for tok in raw_lower_tokens:
+        if normalized_sep == tok or normalized_sep.startswith(tok + "\\"):
+            return True, "Boss, deleting system files or OS directories is prohibited and forbidden."
+
+    try:
+        from app.config.settings import BASE_DIR, EXE_DIR, IS_FROZEN, USER_DATA_ROOT, settings
+        target = Path(clean_raw).resolve()
+        # Check unresolved parent chain for system symlink/junction escapes when target doesn't exist yet
+        real_target = Path(os.path.realpath(clean_raw))
+    except Exception:
+        return True, "Boss, deleting an invalid or unresolvable path is forbidden."
+
+    protected_subtrees = [
+        Path(os.environ.get("SystemRoot", r"C:\Windows")),
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")),
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")),
+        Path(os.environ.get("ProgramData", r"C:\ProgramData")),
+        Path(BASE_DIR) / "app",
+    ]
+    if IS_FROZEN:
+        protected_subtrees.append(Path(EXE_DIR))
+    for root in protected_subtrees:
+        if is_path_within(target, root) or is_path_within(real_target, root):
+            return True, "Boss, deleting system files or OS directories is prohibited and forbidden."
+
+    protected_exact_roots = [
+        Path(target.anchor) if target.anchor else Path(r"C:\\"),
+        Path(r"C:\Users"),
+        Path.home(),
+        Path(BASE_DIR),
+        Path(BASE_DIR) / "data",
+        Path(BASE_DIR) / ".env",
+        Path(BASE_DIR) / ".secret_key",
+        Path(BASE_DIR) / "data" / "dadus.db",
+        Path(BASE_DIR) / "data" / ".hub_secret",
+        Path(BASE_DIR) / "data" / ".secret_key",
+        Path(USER_DATA_ROOT),
+        Path(settings.DATA_DIR),
+        Path(USER_DATA_ROOT) / ".env",
+        Path(settings.DATA_DIR) / "dadus.db",
+        Path(settings.DATA_DIR) / ".hub_secret",
+    ]
+    for exact_root in protected_exact_roots:
+        try:
+            r_exact = exact_root.resolve()
+            if target == r_exact or real_target == r_exact:
+                return True, f"Deletion of protected root or directory '{target.name or target}' is prohibited."
+        except Exception:
+            continue
+
+    return False, None

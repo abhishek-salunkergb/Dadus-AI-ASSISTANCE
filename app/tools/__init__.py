@@ -17,7 +17,7 @@ from app.tools.system import (
     ToggleBluetoothTool
 )
 from app.tools.files import SearchFilesTool, DeleteFileOrFolderTool
-from app.tools.reminders import CreateReminderTool, ListRemindersTool
+from app.tools.reminders import CreateReminderTool, ListRemindersTool, ModifyReminderTool, DeleteReminderTool
 from app.tools.alarms import SetAlarmTool, ListAlarmsTool, CancelAlarmTool, ModifyAlarmTool
 from app.tools.schedule import GetTodayScheduleTool, CreateScheduleItemTool
 from app.tools.memory_tools import StoreMemoryTool, ForgetMemoryTool
@@ -40,6 +40,7 @@ from app.tools.gmail import (
     FindRecruiterEmailsTool,
     OpenEmailThreadTool,
     ReadLatestEmailTool,
+    SearchEmailsTool,
     DraftEmailTool,
     SendEmailTool
 )
@@ -92,6 +93,8 @@ def register_default_tools(registry: ToolRegistry = tool_registry) -> None:
         ModifyAlarmTool(),
         CreateReminderTool(),
         ListRemindersTool(),
+        ModifyReminderTool(),
+        DeleteReminderTool(),
         GetTodayScheduleTool(),
         CreateScheduleItemTool(),
         # Productivity & Tasks
@@ -108,6 +111,7 @@ def register_default_tools(registry: ToolRegistry = tool_registry) -> None:
         FindRecruiterEmailsTool(),
         OpenEmailThreadTool(),
         ReadLatestEmailTool(),
+        SearchEmailsTool(),
         DraftEmailTool(),
         SendEmailTool(),
         # Camera & Gallery

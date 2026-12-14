@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">DADUS Mobile</string>
+    <string name="recognition_service_label">DADUS Speech Recognizer</string>
+    <string name="notification_listener_label">DADUS Notification Assistant</string>
+    <string name="accessibility_service_label">DADUS UI Context Helper</string>
+    <string name="accessibility_service_description">Optional helper to understand non-financial screen context and open supported app actions with your explicit consent. Financial, UPI, and banking screens are permanently blocked from inspection or automation.</string>
+</resources>

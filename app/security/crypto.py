@@ -104,18 +104,18 @@ def _dpapi_unprotect(cipher_bytes: bytes) -> Optional[bytes]:
 
 def _get_or_create_local_key() -> bytes:
     """Get or generate a 32-byte machine-local key for non-Windows environments."""
+    from app.devices.device_manager import apply_restrictive_file_acl
+
     key_path: Path = settings.DATA_DIR / ".secret_key"
     if key_path.exists():
+        apply_restrictive_file_acl(key_path)
         raw = key_path.read_bytes().strip()
         if len(raw) >= 32:
             return hashlib.sha256(raw).digest()
     key_bytes = secrets.token_bytes(32)
     key_path.parent.mkdir(parents=True, exist_ok=True)
     key_path.write_bytes(base64.urlsafe_b64encode(key_bytes))
-    try:
-        os.chmod(key_path, 0o600)
-    except Exception:
-        pass
+    apply_restrictive_file_acl(key_path)
     return hashlib.sha256(base64.urlsafe_b64encode(key_bytes)).digest()
 
 

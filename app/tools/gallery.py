@@ -3,12 +3,13 @@ Accesses real media storage and system photo viewers without simulation.
 """
 from datetime import datetime
 import os
+import sys
 import logging
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel, Field
 
-from app.tools.base import BaseTool, ToolResult
+from app.tools.base import BaseTool, ToolResult, ExecutionStatus
 from app.security.permissions import PermissionLevel, permission_manager
 from app.platform import platform_adapter
 
@@ -41,15 +42,19 @@ class OpenGalleryTool(BaseTool):
             return ToolResult(
                 tool_name=self.name,
                 success=True,
-                message="Opening your photo gallery, Boss.",
-                data={"launched": True}
+                execution_status=ExecutionStatus.STARTED,
+                message="Launched your photo gallery, Boss.",
+                data={"launched": True, "verified": False}
             )
         else:
+            from app.platform.adb_bridge import adb_bridge
+            unsupported = sys.platform != "win32" and not adb_bridge.detect_connected_devices()
             return ToolResult(
                 tool_name=self.name,
                 success=False,
-                message="Boss, I could not open your photo gallery.",
-                error="GALLERY_OPEN_FAILED"
+                execution_status=ExecutionStatus.UNSUPPORTED if unsupported else ExecutionStatus.FAILED,
+                message="Boss, photo gallery launching is unsupported on this platform." if unsupported else "Boss, I could not open your photo gallery.",
+                error="UNSUPPORTED_GALLERY_PLATFORM" if unsupported else "GALLERY_OPEN_FAILED"
             )
 
 
@@ -101,14 +106,19 @@ class ShowRecentPhotosTool(BaseTool):
         msg = f"Boss, here are your {len(photos)} most recent photos:\n" + "\n".join(lines)
 
         # Open latest if requested
+        launched_viewer = False
         if open_latest and photos:
-            platform_adapter.launch_gallery(target_image=photos[0])
-            msg += f"\n\nI have opened the latest photo ('{photos[0].name}') in your viewer."
+            launched_viewer = bool(platform_adapter.launch_gallery(target_image=photos[0]))
+            if launched_viewer:
+                msg += f"\n\nStarted opening the latest photo ('{photos[0].name}') in your viewer."
+            else:
+                msg += f"\n\nListed your photos, but could not launch the external viewer for '{photos[0].name}'."
 
         return ToolResult(
             tool_name=self.name,
             success=True,
+            execution_status=ExecutionStatus.STARTED if open_latest else ExecutionStatus.VERIFIED,
             message=msg,
-            data={"photos": photo_records, "count": len(photos), "latest": str(photos[0])}
+            data={"photos": photo_records, "count": len(photos), "latest": str(photos[0]), "viewer_launched": launched_viewer}
         )
 

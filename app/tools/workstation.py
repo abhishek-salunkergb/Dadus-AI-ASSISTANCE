@@ -11,7 +11,8 @@ from datetime import datetime
 from typing import Optional, Dict, Any, List
 from pydantic import BaseModel, Field
 
-from app.tools.base import BaseTool, ToolResult
+from app.tools.base import BaseTool, ToolResult, ExecutionStatus
+from app.tools.projects import resolve_editor_command
 from app.security.permissions import PermissionLevel
 from app.database.database import get_db_context
 from app.database.models import WorkstationSnapshot
@@ -180,34 +181,53 @@ class RestoreWorkstationStateTool(BaseTool):
             editor = snapshot_data.get("preferred_editor", "Visual Studio Code")
 
             reopened_names = []
+            failed_launches = []
             for p in projects:
                 p_path = p.get("path")
                 if p_path and Path(p_path).exists():
-                    # Launch in editor
-                    editor_lower = editor.lower()
-                    cmd = None
-                    if "cursor" in editor_lower:
-                        cmd = ["cursor", p_path]
-                    elif "notepad" in editor_lower:
-                        cmd = ["notepad", p_path]
-                    else:
-                        cmd = ["code", p_path]
-
                     try:
-                        subprocess.Popen(cmd, shell=True)
+                        cmd = resolve_editor_command(editor, p_path)
+                        proc = subprocess.Popen(cmd, shell=False)
+                        rc = proc.poll() if hasattr(proc, "poll") else None
+                        if isinstance(rc, int) and rc != 0:
+                            raise RuntimeError(f"Editor exited with code {rc}")
                         reopened_names.append(p.get("name", "Project"))
                     except Exception as launch_ex:
                         logger.warning(f"Failed to launch editor for {p_path}: {launch_ex}")
+                        failed_launches.append({"path": p_path, "error": str(launch_ex)})
 
-            proj_str = ", ".join(reopened_names) if reopened_names else "your workspace"
-            reply = f"Boss, I've restored your workstation! Reopened {proj_str} in {editor}."
+            if projects and not reopened_names and failed_launches:
+                return ToolResult(
+                    tool_name=self.name,
+                    success=False,
+                    execution_status=ExecutionStatus.FAILED,
+                    message=f"Boss, failed to reopen saved workstation projects in {editor}.",
+                    error=failed_launches[0]["error"],
+                    data={"failed": failed_launches, **snapshot_data}
+                )
+
+            if not reopened_names:
+                return ToolResult(
+                    tool_name=self.name,
+                    success=False,
+                    execution_status=ExecutionStatus.FAILED,
+                    message=f"Boss, snapshot '{snapshot_name}' had no existing project directories on disk to reopen.",
+                    error="NO_EXISTING_PROJECTS",
+                    data={**snapshot_data, "reopened": [], "failed": failed_launches},
+                )
+
+            proj_str = ", ".join(reopened_names)
+            reply = f"Boss, restored your workstation: started launching {proj_str} in {editor}."
+            if failed_launches:
+                reply += f" ({len(failed_launches)} project(s) failed to launch.)"
 
             logger.info(f"Restored workstation snapshot '{snapshot_name}': {proj_str}")
             return ToolResult(
                 tool_name=self.name,
                 success=True,
+                execution_status=ExecutionStatus.STARTED,
                 message=reply,
-                data=snapshot_data
+                data={**snapshot_data, "reopened": reopened_names, "failed": failed_launches, "verified": False}
             )
         except Exception as ex:
             logger.exception(f"Error restoring workstation state: {ex}")

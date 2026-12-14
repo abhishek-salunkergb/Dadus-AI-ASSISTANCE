@@ -70,10 +70,36 @@ class ContextResolver:
             thread_id = session.context_entities.get("active_thread_id")
             return "open_email_thread", {"thread_id": thread_id}, None
 
-        # 7. Music Result Anaphora: "play the second result", "play the second one"
-        if re.search(r"\bplay\s+the\s+(?:second|2nd)\s+(?:result|one|song|video)\b", lower):
-            active_song = session.context_entities.get("active_song") or "relaxing music"
-            return "play_music", {"song": active_song, "result_index": 1}, None
+        # 7. Result ordinal selection ("open the second result" / "play the second result")
+        ord_res = re.search(r"\b(open|play)\s+the\s+(first|1st|second|2nd|third|3rd)\s+(?:result|one|song|video|link)\b", lower)
+        if ord_res:
+            verb = ord_res.group(1)
+            ord_word = ord_res.group(2)
+            idx = 0 if ord_word in ("first", "1st") else (1 if ord_word in ("second", "2nd") else 2)
+            results = session.context_entities.get("active_search_results")
+            if isinstance(results, list) and idx < len(results):
+                target_item = results[idx]
+                if isinstance(target_item, dict) and target_item.get("url"):
+                    return "open_browser", {"url": target_item["url"]}, None
+            if verb == "play" and session.context_entities.get("active_song"):
+                return "play_music", {"song": session.context_entities["active_song"], "result_index": idx}, None
+            active_q = session.context_entities.get("active_search_query")
+            if active_q:
+                return None, None, (
+                    f"Boss, your '{active_q}' search was opened directly in your external browser tab, "
+                    "so I cannot read or click individual links inside that browser window without an active search API."
+                )
+            return None, None, "Boss, there are no recent search results in this session to select from."
+
+        # 7b. Reminder modification anaphora ("change that reminder to 10 AM")
+        rem_mod = re.search(r"\b(?:change|modify|move|reschedule|update)\s+(?:that|this|the|my)\s+reminder(?:\s+to|\s+for|\s+at)\s+(.+)", clean, re.IGNORECASE)
+        if rem_mod:
+            new_t = rem_mod.group(1).strip(" .?!'\"")
+            active_rem = session.context_entities.get("active_reminder_title")
+            args: Dict[str, Any] = {"new_time": new_t}
+            if active_rem:
+                args["reminder_id_or_title"] = active_rem
+            return "modify_reminder", args, None
 
         # 8. Browser Search Follow-Up: "search for <query>" when browser is active
         search_followup = re.search(r"^(?:now\s+)?search\s+(?:for\s+)?(.+)$", lower)
@@ -92,7 +118,7 @@ class ContextResolver:
         return None, None, None
 
     @classmethod
-    def resolve_meta_query(cls, text: str, session: AgentSessionState) -> Optional[str]:
+    def resolve_meta_query(cls, text: str, session: AgentSessionState, device_id: Optional[str] = None) -> Optional[str]:
         """
         Dynamically answers questions about session discussion history and past logged activities.
         """
@@ -106,8 +132,13 @@ class ContextResolver:
                 return f"Boss, earlier we were discussing: {recent_topics}."
             return "Boss, in this session we haven't discussed other topics yet."
 
-        # Past activity inquiry (yesterday / previous tasks)
+        # Past activity inquiry (global logs are restricted to the host owner to prevent cross-device leakage)
         if re.search(r"\b(?:what\s+did\s+i\s+ask(?:\s+you)?(?:\s+to\s+do)?\s+yesterday|yesterday(?:'s)?\s+(?:tasks|activity|requests)|what\s+i\s+asked\s+yesterday)\b", lower):
+            if device_id and device_id not in ("host_windows_pc", "host_owner"):
+                from app.devices.device_manager import device_manager
+                dev = device_manager.get_device(device_id)
+                if not dev or dev.role != "owner":
+                    return "Boss, global activity logs are restricted to your host owner console for device privacy."
             now = datetime.utcnow()
             yesterday_start = (now - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
             yesterday_end = yesterday_start + timedelta(days=1)

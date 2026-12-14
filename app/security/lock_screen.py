@@ -3,6 +3,7 @@ Ensures DADUS can answer safe voice queries (time, schedule, music) while locked
 without compromising security or bypassing Windows authentication.
 """
 import ctypes
+import sys
 import logging
 from typing import Optional, Set
 
@@ -24,7 +25,9 @@ SAFE_LOCK_SCREEN_TOOLS: Set[str] = {
 }
 
 def is_workstation_locked() -> bool:
-    """Check if Windows desktop workstation is currently locked."""
+    """Check if Windows desktop workstation is currently locked (fail-closed on Win32 desktop errors)."""
+    if sys.platform != "win32":
+        return False
     try:
         user32 = ctypes.windll.user32
         # DESKTOP_SWITCHDESKTOP = 0x0100
@@ -34,8 +37,8 @@ def is_workstation_locked() -> bool:
         user32.CloseDesktop(desk)
         return False
     except Exception as ex:
-        logger.debug(f"Could not check desktop lock status: {ex}")
-        return False
+        logger.warning(f"Workstation lock check failed (failing closed on Windows): {ex}")
+        return True
 
 def can_execute_on_lock_screen(tool_name: Optional[str]) -> bool:
     """Return True if tool is permitted while PC is locked."""

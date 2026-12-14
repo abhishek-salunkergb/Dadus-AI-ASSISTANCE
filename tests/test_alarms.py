@@ -289,9 +289,12 @@ def test_agent_routes_user_spoken_alarm():
     assert res3.tool_called == "list_alarms"
     assert "scheduled alarm" in res3.text.lower()
 
-    # 4. User says "Cancel my alarm"
+    # 4. With 2 scheduled alarms active, 'Cancel my alarm' clarifies instead of guessing arbitrarily
     res4 = agent.process_input("Cancel my alarm", session_id=sid)
-    assert res4.status == "DONE"
-    assert res4.tool_called == "cancel_alarm"
-    assert "cancelled" in res4.text.lower()
+    assert res4.status == "WAITING_CLARIFICATION"
+    assert res4.needs_clarification is True
+    res5 = agent.process_input("2", session_id=sid)
+    assert res5.status == "DONE"
+    assert res5.tool_called == "cancel_alarm"
+    assert "cancelled" in res5.text.lower()
 

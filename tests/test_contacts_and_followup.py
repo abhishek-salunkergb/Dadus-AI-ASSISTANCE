@@ -76,8 +76,9 @@ def test_call_contact_disambiguation_multi_turn(mock_startfile):
     res2 = agent.process_input("Abhishek Chavhan", session_id="call_session")
     assert res2.status == "DONE"
     assert res2.tool_called == "call_contact"
-    assert "Calling Abhishek Chavhan" in res2.text
+    assert "Abhishek Chavhan" in res2.text
     assert "+91 98765 43211" in res2.text
+    assert res2.tool_result["data"]["call_connected"] is False
     assert session.pending_clarification is None
 
 @patch("os.startfile")
@@ -91,7 +92,7 @@ def test_call_contact_disambiguation_by_surname(mock_startfile):
     # Turn 2: User just says the surname "Chavhan"
     res2 = agent.process_input("Chavhan", session_id="call_surname_session")
     assert res2.status == "DONE"
-    assert "Calling Abhishek Chavhan" in res2.text
+    assert "Abhishek Chavhan" in res2.text
 
 @patch("os.startfile")
 def test_call_single_contact_direct(mock_startfile):
@@ -100,7 +101,7 @@ def test_call_single_contact_direct(mock_startfile):
     res = agent.process_input("call rahul", session_id="direct_call_session")
     assert res.status == "DONE"
     assert res.tool_called == "call_contact"
-    assert "Calling Rahul Sharma" in res.text
+    assert "Rahul Sharma" in res.text
     assert res.needs_clarification is False
 
 def test_call_contact_not_found():

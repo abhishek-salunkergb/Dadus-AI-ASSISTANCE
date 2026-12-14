@@ -1,45 +1,96 @@
 """Controlled web browser automation and search tools for DADUS."""
 import os
 import sys
+import time
 import webbrowser
 import urllib.parse
 import logging
-from typing import Optional
-from pydantic import BaseModel, Field, HttpUrl
+import threading
+from typing import Optional, Tuple, Dict
+from pydantic import BaseModel, Field
 
-from app.tools.base import BaseTool, ToolResult
+from app.tools.base import BaseTool, ToolResult, ExecutionStatus
 from app.security.permissions import PermissionLevel, permission_manager
 
 logger = logging.getLogger("DADUS.Browser")
 
+_RECENT_LAUNCHES: Dict[str, float] = {}
+_LAUNCH_LOCK = threading.Lock()
 
-import threading
 
-def launch_browser_url(url: str) -> bool:
-    """Reliably and instantly launch a URL asynchronously across Windows and platforms.
+def launch_browser_url_verified(url: str, timeout: float = 2.0) -> Tuple[bool, ExecutionStatus, Optional[str]]:
+    """Launch a URL in the default browser with bounded result verification and duplicate suppression.
 
-    Runs in a dedicated daemon thread to eliminate Windows ShellExecute / DDE latency,
-    guaranteeing instant sub-millisecond return.
+    Returns (success, execution_status, error_message).
     """
-    clean_url = url.strip()
-    if not (clean_url.startswith("http://") or clean_url.startswith("https://")):
+    clean_url = (url or "").strip()
+    if not clean_url:
+        return False, ExecutionStatus.FAILED, "Empty URL provided."
+
+    if not (clean_url.startswith("http://") or clean_url.startswith("https://") or clean_url.startswith("mailto:")):
         clean_url = f"https://{clean_url}"
 
-    def _worker():
-        if sys.platform == "win32":
-            try:
-                os.startfile(clean_url)
-                return
-            except Exception as ex:
-                logger.debug(f"os.startfile failed for URL {clean_url}: {ex}")
+    parsed = urllib.parse.urlparse(clean_url)
+    if parsed.scheme not in ("http", "https", "mailto") or (parsed.scheme in ("http", "https") and not parsed.netloc):
+        return False, ExecutionStatus.FAILED, f"Invalid URL: '{url}'"
 
+    # Final normalized target guard (prevents schemeless domains like 'pay.google.com' or percent-encoded bypasses)
+    from app.security.financial_guard import inspect_tool_call_financial_policy, record_financial_block
+    is_fin, fin_reason = inspect_tool_call_financial_policy("open_browser", {"url": clean_url}, clean_url)
+    if is_fin:
+        record_financial_block("browser:launch_verified", clean_url)
+        return False, ExecutionStatus.BLOCKED, fin_reason or "Blocked by financial safety policy."
+
+    # Prevent rapid duplicate launches of the exact same URL within 1.5s
+    now = time.monotonic()
+    with _LAUNCH_LOCK:
+        last_ts = _RECENT_LAUNCHES.get(clean_url)
+        if last_ts is not None and (now - last_ts) < 1.5:
+            return True, ExecutionStatus.ACCEPTED, "Duplicate launch suppressed within 1.5s window."
+
+    done_event = threading.Event()
+    outcome: Dict[str, Optional[str]] = {"ok": None, "error": None}
+
+    def _worker():
         try:
-            webbrowser.open(clean_url)
+            if sys.platform == "win32":
+                try:
+                    os.startfile(clean_url)
+                    outcome["ok"] = "1"
+                    return
+                except Exception as ex:
+                    logger.debug(f"os.startfile failed for URL {clean_url}: {ex}")
+                    # Fall through to webbrowser.open
+                    last_err = ex
+            else:
+                last_err = None
+
+            opened = webbrowser.open(clean_url)
+            if opened is False:
+                raise RuntimeError(str(last_err) if last_err else "No runnable browser found.")
+            outcome["ok"] = "1"
         except Exception as ex:
-            logger.error(f"webbrowser.open failed for URL {clean_url}: {ex}")
+            logger.error(f"Browser launch failed for URL {clean_url}: {ex}")
+            outcome["ok"] = "0"
+            outcome["error"] = str(ex)
+        finally:
+            done_event.set()
 
     threading.Thread(target=_worker, daemon=True).start()
-    return True
+    finished = done_event.wait(timeout=timeout)
+    if not finished:
+        return False, ExecutionStatus.UNKNOWN, f"Browser launch timed out after {timeout}s."
+    if outcome["ok"] == "1":
+        with _LAUNCH_LOCK:
+            _RECENT_LAUNCHES[clean_url] = time.monotonic()
+        return True, ExecutionStatus.STARTED, None
+    return False, ExecutionStatus.FAILED, outcome["error"] or "Browser launch failed."
+
+
+def launch_browser_url(url: str) -> bool:
+    """Backwards-compatible wrapper returning True only if browser launch succeeded."""
+    ok, _, _ = launch_browser_url_verified(url)
+    return ok
 
 
 # ==========================================
@@ -67,22 +118,22 @@ class OpenBrowserTool(BaseTool):
         if not (clean_url.startswith("http://") or clean_url.startswith("https://")):
             clean_url = f"https://{clean_url}"
 
-        try:
-            launch_browser_url(clean_url)
+        ok, status, err = launch_browser_url_verified(clean_url)
+        if ok:
             return ToolResult(
                 tool_name=self.name,
                 success=True,
+                execution_status=status,
                 message=f"Opening browser to {clean_url}.",
                 data={"url": clean_url}
             )
-        except Exception as ex:
-            logger.error(f"Failed to open browser URL {clean_url}: {ex}")
-            return ToolResult(
-                tool_name=self.name,
-                success=False,
-                message=f"Boss, I couldn't open {clean_url} in the browser.",
-                error=str(ex)
-            )
+        return ToolResult(
+            tool_name=self.name,
+            success=False,
+            execution_status=status,
+            message=f"Boss, I couldn't open {clean_url} in the browser.",
+            error=err or "BROWSER_LAUNCH_FAILED"
+        )
 
 # ==========================================
 # Tool: search_web
@@ -107,21 +158,22 @@ class SearchWebTool(BaseTool):
 
         encoded = urllib.parse.quote_plus(query.strip())
         search_url = f"https://www.google.com/search?q={encoded}"
-        try:
-            launch_browser_url(search_url)
+        ok, status, err = launch_browser_url_verified(search_url)
+        if ok:
             return ToolResult(
                 tool_name=self.name,
                 success=True,
+                execution_status=status,
                 message=f"Searching the web for '{query}'.",
                 data={"query": query, "url": search_url}
             )
-        except Exception as ex:
-            return ToolResult(
-                tool_name=self.name,
-                success=False,
-                message=f"Boss, I couldn't perform the search for '{query}'.",
-                error=str(ex)
-            )
+        return ToolResult(
+            tool_name=self.name,
+            success=False,
+            execution_status=status,
+            message=f"Boss, I couldn't perform the search for '{query}'.",
+            error=err or "BROWSER_LAUNCH_FAILED"
+        )
 
 # ==========================================
 # Tool: search_youtube
@@ -146,19 +198,20 @@ class SearchYouTubeTool(BaseTool):
 
         encoded = urllib.parse.quote_plus(query.strip())
         yt_url = f"https://www.youtube.com/results?search_query={encoded}"
-        try:
-            launch_browser_url(yt_url)
+        ok, status, err = launch_browser_url_verified(yt_url)
+        if ok:
             return ToolResult(
                 tool_name=self.name,
                 success=True,
+                execution_status=status,
                 message=f"Searching YouTube for '{query}'.",
                 data={"query": query, "url": yt_url}
             )
-        except Exception as ex:
-            return ToolResult(
-                tool_name=self.name,
-                success=False,
-                message=f"Boss, I couldn't open YouTube search for '{query}'.",
-                error=str(ex)
-            )
+        return ToolResult(
+            tool_name=self.name,
+            success=False,
+            execution_status=status,
+            message=f"Boss, I couldn't open YouTube search for '{query}'.",
+            error=err or "BROWSER_LAUNCH_FAILED"
+        )
 

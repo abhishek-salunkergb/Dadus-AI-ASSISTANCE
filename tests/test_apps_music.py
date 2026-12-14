@@ -40,11 +40,12 @@ def test_open_app_not_installed():
     assert "couldn't find" in res.message
     assert res.error == "APP_NOT_FOUND"
 
-def test_music_multiple_apps_clarification():
+def test_music_multiple_apps_clarification(monkeypatch):
     """
     Verify that when multiple music apps are available and no preference is set,
     play_music returns needs_clarification=True.
     """
+    monkeypatch.setattr(MusicManager, "is_spotify_installed", classmethod(lambda cls: True))
     memory_store.forget("preferred_music_app")
     tool = PlayMusicTool()
     res = tool.execute(song="Believer")

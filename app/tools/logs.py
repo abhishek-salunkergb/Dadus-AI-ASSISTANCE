@@ -3,12 +3,13 @@ Enforces two-phase user confirmation, protects active system logs and SQLite sec
 and calculates verified freed disk space.
 """
 import os
+import time
 import logging
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel, Field
 
-from app.tools.base import BaseTool, ToolResult
+from app.tools.base import BaseTool, ToolResult, ExecutionStatus
 from app.security.permissions import PermissionLevel
 from app.config.settings import settings
 
@@ -24,55 +25,102 @@ class CleanLogsTool(BaseTool):
     args_schema = CleanLogsInput
 
     def execute(self, retain_days: int = 0) -> ToolResult:
-        log_dir = Path(settings.LOG_FILE).parent
+        log_dir = Path(settings.LOG_FILE).parent.resolve()
         active_log = Path(settings.LOG_FILE).resolve()
 
-        if not log_dir.exists():
-            return ToolResult(tool_name=self.name, success=True, message="Boss, there are no log files present to clean up.")
+        if not log_dir.exists() or not log_dir.is_dir():
+            return ToolResult(
+                tool_name=self.name,
+                success=True,
+                execution_status=ExecutionStatus.VERIFIED,
+                message="Boss, there are no log files present to clean up.",
+                data={"deleted_count": 0, "skipped_count": 0, "failed_count": 0, "freed_kb": 0.0, "verified": True}
+            )
 
-        # Inspect eligible files (strictly excluding database files, credentials, and configuration)
+        retain = max(0, int(retain_days or 0))
+        cutoff_ts = time.time() - (retain * 86400) if retain > 0 else None
+
         eligible_files: List[Path] = []
-        total_bytes = 0
+        skipped_files: List[str] = []
 
         for f in log_dir.glob("*"):
             if not f.is_file():
                 continue
-            # Never delete database files, audit logs, or configuration
-            if f.suffix in [".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".json", ".env"]:
+            resolved = f.resolve()
+            # Ensure file is strictly inside log_dir
+            if log_dir not in resolved.parents:
                 continue
-            # Protect active log file from being locked or broken while process writes
-            if f.resolve() == active_log:
+            if f.suffix in [".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".json", ".env"]:
+                skipped_files.append(f.name)
+                continue
+            if resolved == active_log:
+                skipped_files.append(f.name)
                 continue
 
             if f.suffix in [".log", ".tmp", ".bak"] or ".log." in f.name:
+                if cutoff_ts is not None:
+                    try:
+                        if f.stat().st_mtime > cutoff_ts:
+                            skipped_files.append(f.name)
+                            continue
+                    except Exception:
+                        skipped_files.append(f.name)
+                        continue
                 eligible_files.append(f)
-                try:
-                    total_bytes += f.stat().st_size
-                except Exception:
-                    pass
 
-        # Perform safe deletion of eligible temporary logs
         deleted_count = 0
         freed_bytes = 0
+        failed_files: List[Dict[str, str]] = []
 
         for f in eligible_files:
             try:
                 f_size = f.stat().st_size
                 f.unlink(missing_ok=True)
-                deleted_count += 1
-                freed_bytes += f_size
+                if f.exists():
+                    failed_files.append({"file": f.name, "error": "File still exists after unlink"})
+                else:
+                    deleted_count += 1
+                    freed_bytes += f_size
             except Exception as ex:
                 logger.warning(f"Could not delete log file {f.name}: {ex}")
+                failed_files.append({"file": f.name, "error": str(ex)})
 
         freed_kb = freed_bytes / 1024.0
-        logger.info(f"Cleaned up {deleted_count} log files ({freed_kb:.1f} KB freed).")
+        all_ok = len(failed_files) == 0
 
+        if not all_ok:
+            return ToolResult(
+                tool_name=self.name,
+                success=False,
+                execution_status=ExecutionStatus.FAILED,
+                message=(
+                    f"Log cleanup finished with {len(failed_files)} failure(s), Boss. "
+                    f"Removed {deleted_count} files ({freed_kb:.1f} KB freed), skipped {len(skipped_files)}."
+                ),
+                error="PARTIAL_CLEANUP_FAILURE" if deleted_count > 0 else "CLEANUP_FAILED",
+                data={
+                    "deleted_count": deleted_count,
+                    "skipped_count": len(skipped_files),
+                    "failed_count": len(failed_files),
+                    "failed_files": failed_files,
+                    "freed_kb": freed_kb,
+                    "verified": False
+                }
+            )
+
+        logger.info(f"Cleaned up {deleted_count} log files ({freed_kb:.1f} KB freed).")
         return ToolResult(
             tool_name=self.name,
             success=True,
-            message=f"Log cleanup complete, Boss. Removed {deleted_count} temporary files, freeing {freed_kb:.1f} KB of disk space. All security audit records remain safely preserved.",
+            execution_status=ExecutionStatus.VERIFIED,
+            message=(
+                f"Log cleanup complete, Boss. Removed {deleted_count} temporary files "
+                f"({freed_kb:.1f} KB freed, {len(skipped_files)} retained/protected)."
+            ),
             data={
                 "deleted_count": deleted_count,
+                "skipped_count": len(skipped_files),
+                "failed_count": 0,
                 "freed_kb": freed_kb,
                 "verified": True
             }

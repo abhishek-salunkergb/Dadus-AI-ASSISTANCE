@@ -5,9 +5,11 @@ as well as Zero-Key local LLMs (Ollama) with runtime UI configuration.
 import os
 import json
 import time
+import threading
 import logging
 import urllib.request
 import urllib.error
+from contextlib import contextmanager
 from typing import Optional, Dict, Any, List, Tuple
 from pydantic import BaseModel
 
@@ -124,12 +126,20 @@ class LLMManager:
     def __init__(self):
         self._ollama_cache_ts: float = 0.0
         self._ollama_models: List[str] = []
+        self._tier_local = threading.local()
+
+    @contextmanager
+    def complexity_tier(self, tier: str = "standard"):
+        """Propagate requested complexity tier without changing chat_completion(messages, tools) call signature."""
+        prev = getattr(self._tier_local, "tier", None)
+        self._tier_local.tier = tier or "standard"
+        try:
+            yield
+        finally:
+            self._tier_local.tier = prev
 
     def probe_ollama(self, force: bool = False) -> Tuple[bool, List[str]]:
         """Fast check (<400ms) for a local Ollama daemon."""
-        if os.environ.get("PYTEST_CURRENT_TEST"):
-            return False, []
-
         now = time.time()
         if not force and (now - self._ollama_cache_ts) < 60.0:
             return len(self._ollama_models) > 0, list(self._ollama_models)
@@ -162,8 +172,7 @@ class LLMManager:
 
     def get_config(self, include_secret: bool = False) -> Dict[str, Any]:
         """Returns active LLM configuration, prioritizing DB-saved UI config over .env defaults."""
-        in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
-        db_cfg = None if in_pytest else self._load_db_config()
+        db_cfg = self._load_db_config()
 
         if db_cfg:
             provider = db_cfg.get("provider", "auto")
@@ -254,17 +263,25 @@ class LLMManager:
         logger.info(f"Updated active LLM config: provider={provider}, model={resolved_model}")
         return self.get_config(include_secret=False)
 
-    def resolve_active_backend(self) -> Optional[Dict[str, Any]]:
+    def resolve_active_backend(self, complexity: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """
         Determines whether an LLM backend (Cloud BYOK or Local Ollama) is ready to serve requests.
-        Returns connection dict {api_key, base_url, model, provider, temperature} or None.
+        Selects fast/standard/complex tier model where configured without breaking existing defaults.
         """
         cfg = self.get_config(include_secret=True)
         provider = cfg["provider"]
+        raw_tier = complexity or getattr(self._tier_local, "tier", None) or "standard"
+        tier = raw_tier.lower()
 
-        # Test isolation guard: if pytest explicitly cleared OPENAI_API_KEY, don't hit external networks
-        if os.environ.get("PYTEST_CURRENT_TEST") and not cfg["has_api_key"]:
-            return None
+        def _tiered_model(base_model: str) -> str:
+            if tier == "fast":
+                if settings.LLM_FAST_MODEL:
+                    return settings.LLM_FAST_MODEL
+                if base_model == "gpt-4o":
+                    return "gpt-4o-mini"
+            elif tier == "complex" and settings.LLM_COMPLEX_MODEL:
+                return settings.LLM_COMPLEX_MODEL
+            return base_model
 
         if provider == "auto":
             if cfg["has_api_key"]:
@@ -272,8 +289,9 @@ class LLMManager:
                     "provider": "cloud",
                     "api_key": cfg["api_key"],
                     "base_url": cfg["base_url"],
-                    "model": cfg["model"],
+                    "model": _tiered_model(cfg["model"]),
                     "temperature": cfg["temperature"],
+                    "tier": tier,
                 }
             ollama_ok, ollama_models = self.probe_ollama()
             if ollama_ok and ollama_models:
@@ -283,6 +301,7 @@ class LLMManager:
                     "base_url": "http://localhost:11434/v1",
                     "model": ollama_models[0],
                     "temperature": cfg["temperature"],
+                    "tier": tier,
                 }
             return None
 
@@ -297,6 +316,7 @@ class LLMManager:
                 "base_url": cfg["base_url"] or "http://localhost:11434/v1",
                 "model": chosen_model,
                 "temperature": cfg["temperature"],
+                "tier": tier,
             }
 
         if provider == "custom":
@@ -304,8 +324,9 @@ class LLMManager:
                 "provider": "custom",
                 "api_key": cfg["api_key"] or "custom-local",
                 "base_url": cfg["base_url"],
-                "model": cfg["model"],
+                "model": _tiered_model(cfg["model"]),
                 "temperature": cfg["temperature"],
+                "tier": tier,
             }
 
         # Cloud BYOK providers (gemini, groq, openai, openrouter)
@@ -314,8 +335,9 @@ class LLMManager:
                 "provider": provider,
                 "api_key": cfg["api_key"],
                 "base_url": cfg["base_url"],
-                "model": cfg["model"],
+                "model": _tiered_model(cfg["model"]),
                 "temperature": cfg["temperature"],
+                "tier": tier,
             }
         return None
 
@@ -344,12 +366,13 @@ class LLMManager:
         self,
         messages: List[Dict[str, str]],
         tools: Optional[List[Dict[str, Any]]] = None,
-        backend_override: Optional[Dict[str, Any]] = None
+        backend_override: Optional[Dict[str, Any]] = None,
+        complexity: Optional[str] = None,
     ) -> Any:
         """Executes a chat completion using the active or overridden LLM backend."""
         from openai import OpenAI
 
-        backend = backend_override or self.resolve_active_backend()
+        backend = backend_override or self.resolve_active_backend(complexity=complexity)
         if not backend:
             raise RuntimeError("No active LLM backend configured.")
 

@@ -33,12 +33,15 @@ def test_task_creation_and_listing():
     assert "tasks" in res.text.lower()
     assert "complete my Django project" in res.text
 
-def test_project_discovery_and_launch():
+def test_project_discovery_and_launch(tmp_path):
     """Verify locating a software project directory on disk and launching in code editor."""
+    django_dir = tmp_path / "Django"
+    django_dir.mkdir()
     with patch("app.tools.projects.locate_project_folder") as mock_loc, \
          patch("subprocess.Popen") as mock_popen, \
          patch("os.startfile") as mock_sf:
-        mock_loc.return_value = Path(r"C:\Projects\Django")
+        mock_popen.return_value.poll.return_value = None
+        mock_loc.return_value = django_dir
         res = dadus_agent.process_input("Find my Django project and open it in VS Code.", session_id="test_project_session")
         assert res.status == "DONE"
         assert "VS Code" in res.text or "Visual Studio Code" in res.text
@@ -47,6 +50,7 @@ def test_desktop_screenshot_capture():
     """Verify desktop screen capture tool invocation."""
     with patch("PIL.ImageGrab.grab") as mock_grab:
         mock_img = MagicMock()
+        mock_img.save.side_effect = lambda path, *a, **kw: Path(path).write_bytes(b"PNG")
         mock_grab.return_value = mock_img
         res = dadus_agent.process_input("Take a screenshot.", session_id="test_screenshot_session")
         assert res.status == "DONE"
@@ -106,7 +110,9 @@ def test_conversational_brain_volume_slightly_lower():
     """Verify relative volume decrease intent mapping."""
     with patch("pycaw.pycaw.AudioUtilities.GetSpeakers") as mock_speakers:
         mock_endpoint = MagicMock()
-        mock_endpoint.GetMasterVolumeLevelScalar.return_value = 0.50
+        mock_endpoint._vol = 0.50
+        mock_endpoint.GetMasterVolumeLevelScalar.side_effect = lambda: mock_endpoint._vol
+        mock_endpoint.SetMasterVolumeLevelScalar.side_effect = lambda val, _: setattr(mock_endpoint, "_vol", val)
         mock_speakers.return_value.EndpointVolume = mock_endpoint
         res = dadus_agent.process_input("Make the volume slightly lower.")
         assert res.status == "DONE"

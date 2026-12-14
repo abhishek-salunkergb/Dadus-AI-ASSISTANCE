@@ -9,13 +9,11 @@ def get_platform_adapter() -> BasePlatformAdapter:
     if sys.platform == "win32":
         from app.platform.windows import WindowsPlatformAdapter
         return WindowsPlatformAdapter()
-    elif "android" in sys.platform.lower():
-        from app.platform.android import AndroidPlatformAdapter
+    from app.platform.android import AndroidPlatformAdapter, is_android_os
+    if is_android_os() or "android" in sys.platform.lower():
         return AndroidPlatformAdapter()
-    else:
-        # Default to Windows for desktop workstation environments
-        from app.platform.windows import WindowsPlatformAdapter
-        return WindowsPlatformAdapter()
+    # Ordinary Linux/Docker: use AndroidPlatformAdapter (which reports UNSUPPORTED unless ADB device is attached)
+    return AndroidPlatformAdapter()
 
 
 platform_adapter: BasePlatformAdapter = get_platform_adapter()

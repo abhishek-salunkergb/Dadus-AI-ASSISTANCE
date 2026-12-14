@@ -1,10 +1,14 @@
 """Database models for DADUS personal assistant."""
-from datetime import datetime, date
+from datetime import datetime, date, timezone
 from typing import Optional
-from sqlalchemy import Column, Integer, String, DateTime, Date, Text, Boolean
+from sqlalchemy import Column, Integer, String, DateTime, Date, Text, Boolean, Float, Index
 from sqlalchemy.orm import declarative_base
 
 Base = declarative_base()
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 class Reminder(Base):
     """Stores user reminders with scheduled trigger times and status."""
@@ -177,6 +181,7 @@ class SessionRecord(Base):
     __tablename__ = "sessions"
 
     session_id = Column(String(100), primary_key=True, index=True)
+    owner_device_id = Column(String(100), nullable=True, index=True)
     state_json = Column(Text, nullable=False, default="{}")
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -184,22 +189,61 @@ class SessionRecord(Base):
     def to_dict(self):
         return {
             "session_id": self.session_id,
+            "owner_device_id": self.owner_device_id,
             "state_json": self.state_json,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None
         }
 
 
+class PendingConfirmationRecord(Base):
+    """Persistent confirmation requests across restarts with strict session/device/status isolation."""
+    __tablename__ = "pending_confirmations"
+
+    action_id = Column(String(64), primary_key=True, index=True)
+    session_id = Column(String(100), nullable=False, index=True)
+    device_id = Column(String(100), nullable=True, index=True)
+    tool_name = Column(String(100), nullable=False)
+    arguments_json = Column(Text, nullable=False, default="{}")
+    prompt_message = Column(Text, nullable=False)
+    status = Column(String(32), nullable=False, default="pending", index=True)  # pending, confirmed, rejected, expired, executed, failed
+    idempotency_key = Column(String(128), nullable=True, index=True)
+    created_at = Column(Float, nullable=False)
+    expires_at = Column(Float, nullable=False, index=True)
+    resolved_at = Column(Float, nullable=True)
+
+
+class ExecutionIdempotencyRecord(Base):
+    """Stores idempotency outcomes to prevent duplicate tool/chat side-effects on retries."""
+    __tablename__ = "idempotency_records"
+
+    record_id = Column(String(128), primary_key=True, index=True)
+    idempotency_key = Column(String(128), nullable=False, index=True)
+    session_id = Column(String(100), nullable=False, index=True)
+    device_id = Column(String(100), nullable=True, index=True)
+    tool_name = Column(String(100), nullable=False, index=True)
+    request_hash = Column(String(64), nullable=False)
+    status = Column(String(32), nullable=False, default="in_progress", index=True)  # in_progress, completed, blocked, failed
+    result_json = Column(Text, nullable=True)
+    created_at = Column(Float, nullable=False)
+    updated_at = Column(Float, nullable=False)
+    expires_at = Column(Float, nullable=False, index=True)
+
+
 class PairedDevice(Base):
-    """Stores registered client devices and cryptographic authentication tokens."""
+    """Stores registered client devices, SHA-256 token digests, roles, and revocation state."""
     __tablename__ = "paired_devices"
 
     device_id = Column(String(100), primary_key=True, index=True)
     name = Column(String(255), nullable=False)
     device_type = Column(String(50), nullable=False)
+    role = Column(String(32), nullable=False, default="companion")  # "owner" or "companion"
     capabilities_json = Column(Text, nullable=False, default="[]")
     auth_token = Column(String(255), nullable=True)
     ip_address = Column(String(50), nullable=True)
+    is_revoked = Column(Boolean, nullable=False, default=False)
+    revoked_at = Column(DateTime, nullable=True)
+    token_expires_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     last_active = Column(DateTime, default=datetime.utcnow)
 
@@ -208,12 +252,30 @@ class PairedDevice(Base):
             "device_id": self.device_id,
             "name": self.name,
             "device_type": self.device_type,
+            "role": self.role,
             "capabilities_json": self.capabilities_json,
-            "auth_token": self.auth_token,
+            "is_revoked": bool(self.is_revoked),
+            "revoked_at": self.revoked_at.isoformat() if self.revoked_at else None,
+            "token_expires_at": self.token_expires_at.isoformat() if self.token_expires_at else None,
             "ip_address": self.ip_address,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "last_active": self.last_active.isoformat() if self.last_active else None
         }
+
+
+class PairingCodeRecord(Base):
+    """Stores hashed single-use time-limited pairing codes for secure device onboarding."""
+    __tablename__ = "pairing_codes"
+
+    code_id = Column(String(64), primary_key=True, index=True)
+    code_hash = Column(String(128), unique=True, nullable=False, index=True)
+    role = Column(String(32), nullable=False, default="companion")
+    created_by = Column(String(100), nullable=False, default="owner")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    expires_at = Column(DateTime, nullable=False)
+    consumed = Column(Boolean, nullable=False, default=False)
+    consumed_at = Column(DateTime, nullable=True)
+    consumed_by_device_id = Column(String(100), nullable=True)
 
 
 class WorkstationSnapshot(Base):
@@ -242,7 +304,61 @@ class SystemSetting(Base):
     key = Column(String(128), unique=True, index=True, nullable=False)
     value_json = Column(Text, nullable=False)
     is_encrypted = Column(Boolean, default=False)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_at = Column(DateTime, default=_utc_now, onupdate=_utc_now)
+
+
+class NotificationOutbox(Base):
+    """Persistent transactional outbox for reliable, restart-recoverable Reminder and Alarm notifications."""
+    __tablename__ = "notification_outbox"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    source_type = Column(String(32), nullable=False, index=True)  # "reminder" | "alarm"
+    source_id = Column(Integer, nullable=True, index=True)
+    dedup_key = Column(String(192), unique=True, nullable=False, index=True)
+    title = Column(String(255), nullable=False)
+    spoken_text = Column(Text, nullable=False)
+    toast_title = Column(String(255), nullable=False)
+    toast_message = Column(Text, nullable=False)
+    play_sound = Column(Boolean, nullable=False, default=False)
+    scheduled_for = Column(DateTime, nullable=False)
+    status = Column(String(32), nullable=False, default="pending", index=True)  # pending, delivered, failed
+    toast_delivered = Column(Boolean, nullable=False, default=False)
+    tts_delivered = Column(Boolean, nullable=False, default=False)
+    attempt_count = Column(Integer, nullable=False, default=0)
+    next_retry_at = Column(DateTime, nullable=True, index=True)
+    last_error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=_utc_now)
+    delivered_at = Column(DateTime, nullable=True)
+
+
+class ExecutionCheckpointRecord(Base):
+    """Durable, bounded SQLite checkpoint for multi-step CognitiveExecutive workflows."""
+    __tablename__ = "execution_checkpoints"
+    __table_args__ = (
+        Index("ix_exec_cp_session_status", "session_id", "status"),
+    )
+
+    plan_id = Column(String(64), primary_key=True, unique=True, index=True, nullable=False)
+    session_id = Column(String(100), nullable=False, index=True)
+    device_id = Column(String(100), nullable=True, index=True)
+    status = Column(String(32), nullable=False, default="PLANNING", index=True)
+    current_step_index = Column(Integer, nullable=False, default=0)
+    plan_json = Column(Text, nullable=False, default="{}")
+    completed_steps_json = Column(Text, nullable=False, default="[]")
+    step_states_json = Column(Text, nullable=False, default="[]")
+    pending_confirmation_id = Column(String(64), nullable=True, index=True)
+    pending_clarification_json = Column(Text, nullable=True)
+    resume_count = Column(Integer, nullable=False, default=0)
+    recovery_attempts = Column(Integer, nullable=False, default=0)
+    last_error = Column(Text, nullable=True)
+    version = Column(Integer, nullable=False, default=1)
+    schema_version = Column(Integer, nullable=False, default=1)
+    quarantined = Column(Boolean, nullable=False, default=False, index=True)
+    quarantine_reason = Column(Text, nullable=True)
+    created_at = Column(Float, nullable=False)
+    updated_at = Column(Float, nullable=False, index=True)
+
+
 
 
 

@@ -38,6 +38,7 @@ data/*.db
 data/*.db-*
 data/*.sqlite3
 data/*.sqlite*
+data/.hub_secret
 data/screenshots/*
 data/audio/*
 !data/screenshots/.gitkeep
@@ -64,3 +65,23 @@ $RECYCLE.BIN/
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Android build artifacts
+android/.gradle/
+android/local.properties
+android/**/build/
+android/*.iml
+android/.idea/
+
+# Runtime credentials, scratch, and temporary test scripts
+data/credentials/
+data/scratch/*
+!data/scratch/.gitkeep
+testinhpython.py
+
+# Packaged Windows release binaries, build staging, and marketing media
+release/build/
+release/v1.0.0/DADUS AI/
+release/v1.0.0/*.exe
+release/v1.0.0/*.zip
+marketing/

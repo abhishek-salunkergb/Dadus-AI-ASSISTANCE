@@ -7,8 +7,8 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 import send2trash
 
-from app.tools.base import BaseTool, ToolResult
-from app.security.permissions import PermissionLevel
+from app.tools.base import BaseTool, ToolResult, ExecutionStatus
+from app.security.permissions import PermissionLevel, is_protected_deletion_path
 from app.config.settings import settings, BASE_DIR
 
 logger = logging.getLogger("DADUS.Files")
@@ -115,21 +115,17 @@ class DeleteFileOrFolderTool(BaseTool):
 
     def execute(self, path: str) -> ToolResult:
         logger.info(f"Executing confirmed deletion of: {path}")
-        target = Path(path).resolve()
-
-        # Prevent deletion of protected roots or user home directory root
-        forbidden_targets = [
-            Path(os.environ.get("SystemRoot", r"C:\Windows")).resolve(),
-            Path.home().resolve(),
-            Path(BASE_DIR).resolve(),
-        ]
-        if target in forbidden_targets or any(target == f for f in forbidden_targets):
+        is_protected, deny_reason = is_protected_deletion_path(path)
+        if is_protected:
             return ToolResult(
                 tool_name=self.name,
                 success=False,
-                message=f"Deletion of protected root or system directory '{target.name}' is prohibited.",
+                execution_status=ExecutionStatus.FAILED,
+                message=deny_reason or "Deletion of protected system files or directories is prohibited.",
                 error="PERMISSION_DENIED"
             )
+
+        target = Path(path).resolve()
 
         if not target.exists():
             return ToolResult(
@@ -142,11 +138,21 @@ class DeleteFileOrFolderTool(BaseTool):
         try:
             # Move safely to Recycle Bin rather than hard permanent deletion
             send2trash.send2trash(str(target))
+            if target.exists():
+                return ToolResult(
+                    tool_name=self.name,
+                    success=False,
+                    execution_status=ExecutionStatus.FAILED,
+                    message=f"Boss, '{target.name}' is still present on disk after attempting removal.",
+                    error="DELETE_VERIFICATION_FAILED",
+                    data={"path": str(target), "verified": False},
+                )
             return ToolResult(
                 tool_name=self.name,
                 success=True,
+                execution_status=ExecutionStatus.VERIFIED,
                 message=f"Successfully moved '{target.name}' to the Recycle Bin, boss.",
-                data={"path": str(target), "status": "recycled"}
+                data={"path": str(target), "status": "recycled", "verified": True}
             )
         except Exception as ex:
             logger.error(f"Failed to delete {path}: {ex}")

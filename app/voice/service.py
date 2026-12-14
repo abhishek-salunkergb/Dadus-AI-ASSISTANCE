@@ -41,6 +41,7 @@ class VoiceAgentService:
     def __init__(self):
         self._state = VoiceState.IDLE_WAKE_MONITORING
         self._state_lock = threading.Lock()
+        self._turn_lock = threading.Lock()
         self._running = False
         self._worker_thread: Optional[threading.Thread] = None
         self._session_id = "voice_agent_session"
@@ -49,6 +50,8 @@ class VoiceAgentService:
         self.wake_phrases = ["hey dadus", "dadus", "ok dadus", "hi dadus", "hello dadus"]
         self.conversation_timeout = 7.0  # seconds to wait for follow-up command
         self.last_interaction_time = 0.0
+        self.last_turn_latency_ms: Optional[float] = None
+        self.turns_handled: int = 0
         self.mic_available = True
         self.last_error: Optional[str] = None
 
@@ -88,7 +91,9 @@ class VoiceAgentService:
         except Exception:
             pass
 
-        for cb in self.state_listeners:
+        with self._state_lock:
+            listeners = list(self.state_listeners)
+        for cb in listeners:
             try:
                 cb(new_state, message)
             except Exception as ex:
@@ -114,11 +119,15 @@ class VoiceAgentService:
         logger.info("DADUS VoiceAgentService stopped.")
 
     def trigger_wake_manually(self, initial_command: Optional[str] = None) -> None:
-        """Allows hotkey or UI trigger to bypass wake word and immediately enter conversation."""
+        """Allows hotkey or UI trigger to bypass wake word without spawning overlapping mic turns."""
         try:
             get_tts_provider().stop()
         except Exception:
             pass
+
+        if self._turn_lock.locked():
+            logger.debug("Voice turn already active; ignoring duplicate manual wake trigger.")
+            return
 
         threading.Thread(target=self._handle_active_turn, args=(initial_command, True), daemon=True).start()
 
@@ -130,6 +139,8 @@ class VoiceAgentService:
             "running": self._running,
             "microphone_available": self.mic_available,
             "last_error": self.last_error,
+            "last_turn_latency_ms": self.last_turn_latency_ms,
+            "turns_handled": self.turns_handled,
             "conversation_timeout_seconds": self.conversation_timeout
         }
 
@@ -188,7 +199,7 @@ class VoiceAgentService:
 
                         if not text:
                             try:
-                                text = recognizer.recognize_google(audio, language="en-US").strip()
+                                text = recognizer.recognize_google(audio, language=settings.STT_LANGUAGE).strip()
                             except (sr.UnknownValueError, sr.RequestError):
                                 continue
 
@@ -230,7 +241,16 @@ class VoiceAgentService:
                 time.sleep(1.0)
 
     def _handle_active_turn(self, inline_command: Optional[str] = None, is_new_wake: bool = False) -> None:
-        """Executes a full interactive conversational cycle with multi-turn support."""
+        """Executes a full interactive conversational cycle with non-overlapping turn serialization."""
+        if not self._turn_lock.acquire(blocking=False):
+            return
+        try:
+            self._execute_active_turn_serialized(inline_command=inline_command, is_new_wake=is_new_wake)
+        finally:
+            self._turn_lock.release()
+
+    def _execute_active_turn_serialized(self, inline_command: Optional[str] = None, is_new_wake: bool = False) -> None:
+        """Inner active conversational turn execution."""
         tts = get_tts_provider()
         stt = get_stt_provider()
 
@@ -306,15 +326,25 @@ class VoiceAgentService:
 
                 # 5. Task Execution
                 self._set_state(VoiceState.TASK_EXECUTION, f"Executing: '{command_text}'")
-                response = dadus_agent.process_input(command_text, session_id=self._session_id)
+                t0 = time.monotonic()
+                response = dadus_agent.process_input(command_text, session_id=self._session_id, device_id="host_windows_pc")
+                self.last_turn_latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                self.turns_handled += 1
 
                 # 6. Result Verification
                 self._set_state(VoiceState.RESULT_VERIFICATION, "Verifying execution outcome")
                 time.sleep(0.1)
 
-                # 7. Spoken Response
-                reply_text = response.text or "Done, Boss."
-                self._set_state(VoiceState.SPOKEN_RESPONSE, reply_text)
+                # 7. Spoken Response (preserve ERROR/UNKNOWN state truthfully)
+                if response.status == "ERROR" or getattr(response, "execution_status", None) in ("FAILED", "UNSUPPORTED"):
+                    reply_text = response.text or "Boss, that action failed."
+                    self._set_state(VoiceState.ERROR, reply_text)
+                elif response.status == "UNKNOWN" or getattr(response, "execution_status", None) == "UNKNOWN":
+                    reply_text = response.text or "Boss, the outcome could not be verified."
+                    self._set_state(VoiceState.SPOKEN_RESPONSE, reply_text)
+                else:
+                    reply_text = response.text or "Done, Boss."
+                    self._set_state(VoiceState.SPOKEN_RESPONSE, reply_text)
                 tts.speak(reply_text, async_mode=False)
 
                 # Update interaction timestamp for follow-up window

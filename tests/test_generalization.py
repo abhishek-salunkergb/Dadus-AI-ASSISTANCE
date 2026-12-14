@@ -35,9 +35,11 @@ def test_pronoun_resolution_close_it(mock_sf, mock_popen):
     assert res1.status == "DONE"
     assert res1.tool_called == "open_app"
 
-    # Turn 2: Natural pronoun reference "close it"
-    with patch("app.tools.apps.subprocess.run") as mock_subrun:
-        mock_subrun.return_value = MagicMock(returncode=0)
+    # Turn 2: Natural pronoun reference "close it" (with mocked running chrome.exe for truthful close check)
+    mock_chrome = MagicMock()
+    mock_chrome.info = {"pid": 99101, "name": "chrome.exe"}
+    with patch("app.tools.apps.psutil.process_iter", return_value=[mock_chrome]), \
+         patch("app.tools.apps.psutil.wait_procs", return_value=([mock_chrome], [])):
         res2 = agent.process_input("close it", session_id=sid)
         assert res2.status == "DONE"
         assert res2.tool_called == "close_app"
@@ -55,9 +57,11 @@ def test_pronoun_resolution_close_that_different_app(mock_sf, mock_popen):
     assert res1.status == "DONE"
     assert res1.tool_called == "open_app"
 
-    # Turn 2: Natural pronoun reference "close that"
-    with patch("app.tools.apps.subprocess.run") as mock_subrun:
-        mock_subrun.return_value = MagicMock(returncode=0)
+    # Turn 2: Natural pronoun reference "close that" (with mocked running notepad.exe for truthful close check)
+    mock_notepad = MagicMock()
+    mock_notepad.info = {"pid": 99102, "name": "notepad.exe"}
+    with patch("app.tools.apps.psutil.process_iter", return_value=[mock_notepad]), \
+         patch("app.tools.apps.psutil.wait_procs", return_value=([mock_notepad], [])):
         res2 = agent.process_input("close that", session_id=sid)
         assert res2.status == "DONE"
         assert res2.tool_called == "close_app"
@@ -70,7 +74,9 @@ def test_relative_volume_pronouns():
 
     with patch("pycaw.pycaw.AudioUtilities.GetSpeakers") as mock_spk:
         mock_endpoint = MagicMock()
-        mock_endpoint.GetMasterVolumeLevelScalar.return_value = 0.40
+        mock_endpoint._vol = 0.40
+        mock_endpoint.GetMasterVolumeLevelScalar.side_effect = lambda: mock_endpoint._vol
+        mock_endpoint.SetMasterVolumeLevelScalar.side_effect = lambda val, _: setattr(mock_endpoint, "_vol", val)
         mock_spk.return_value.EndpointVolume = mock_endpoint
 
         # "make it louder"

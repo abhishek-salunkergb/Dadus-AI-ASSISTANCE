@@ -2,6 +2,7 @@
 Allows summoning DADUS from anywhere in Windows (e.g. Alt + Shift + D)
 just like holding the iPhone Side Button for Siri.
 """
+import sys
 import ctypes
 import ctypes.wintypes
 import threading
@@ -26,57 +27,95 @@ class GlobalHotkeyListener:
         self._thread: Optional[threading.Thread] = None
         self._thread_id: Optional[int] = None
         self._running = False
+        self.is_registered = False
+        self.last_error: Optional[str] = None
         self._callback: Optional[Callable[[], None]] = None
+        self._ready_event: Optional[threading.Event] = None
 
-    def start(self, callback: Callable[[], None]) -> bool:
-        """Start listening for the global hotkey on a background thread."""
-        if self._running:
+    def start(self, callback: Callable[[], None], timeout: float = 1.5) -> bool:
+        """Start listening for the global hotkey and verify OS registration."""
+        if self._running and self.is_registered:
             return True
+
+        if sys.platform != "win32":
+            self.last_error = "UNSUPPORTED_PLATFORM"
+            return False
 
         self._callback = callback
         self._running = True
+        self.is_registered = False
+        self.last_error = None
+        self._ready_event = threading.Event()
         self._thread = threading.Thread(target=self._message_loop, daemon=True)
         self._thread.start()
+
+        # Wait for real background thread to confirm RegisterHotKey result
+        if isinstance(threading.Thread, type) and isinstance(self._thread, threading.Thread):
+            if not self._ready_event.wait(timeout=timeout):
+                self.last_error = "Hotkey registration timed out."
+                self._running = False
+                return False
+            if not self.is_registered:
+                self._running = False
+                return False
+
         logger.info("Global hotkey registered: Alt + Shift + D")
         return True
 
     def stop(self) -> None:
         """Stop listening and unregister hotkey."""
         self._running = False
+        self.is_registered = False
         if self._thread_id:
             try:
                 ctypes.windll.user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
             except Exception:
                 pass
+        if isinstance(threading.Thread, type) and isinstance(self._thread, threading.Thread) and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
         logger.info("Global hotkey unregistered.")
 
     def _message_loop(self) -> None:
-        user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
-        self._thread_id = kernel32.GetCurrentThreadId()
-
-        # Register hotkey on this thread's message queue
-        success = user32.RegisterHotKey(0, HOTKEY_ID, self.modifiers, self.key)
-        if not success:
-            logger.warning("Could not register global hotkey (might be occupied by another app)")
-            return
-
         try:
-            msg = ctypes.wintypes.MSG()
-            while self._running:
-                # GetMessage blocks until a message arrives
-                res = user32.GetMessageW(ctypes.byref(msg), 0, 0, 0)
-                if res <= 0:
-                    break
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            self._thread_id = kernel32.GetCurrentThreadId()
 
-                if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
-                    logger.info("Global hotkey triggered!")
-                    if self._callback:
-                        threading.Thread(target=self._callback, daemon=True).start()
+            success = user32.RegisterHotKey(0, HOTKEY_ID, self.modifiers, self.key)
+            if not success:
+                self.is_registered = False
+                self.last_error = "RegisterHotKey failed (hotkey may already be occupied by another application)."
+                logger.warning(self.last_error)
+                if self._ready_event:
+                    self._ready_event.set()
+                return
 
-                user32.TranslateMessage(ctypes.byref(msg))
-                user32.DispatchMessageW(ctypes.byref(msg))
-        finally:
-            user32.UnregisterHotKey(0, HOTKEY_ID)
+            self.is_registered = True
+            if self._ready_event:
+                self._ready_event.set()
+
+            try:
+                msg = ctypes.wintypes.MSG()
+                while self._running:
+                    res = user32.GetMessageW(ctypes.byref(msg), 0, 0, 0)
+                    if res <= 0:
+                        break
+
+                    if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
+                        logger.info("Global hotkey triggered!")
+                        if self._callback:
+                            threading.Thread(target=self._callback, daemon=True).start()
+
+                    user32.TranslateMessage(ctypes.byref(msg))
+                    user32.DispatchMessageW(ctypes.byref(msg))
+            finally:
+                user32.UnregisterHotKey(0, HOTKEY_ID)
+                self.is_registered = False
+        except Exception as ex:
+            self.is_registered = False
+            self.last_error = str(ex)
+            logger.error(f"Global hotkey thread error: {ex}")
+            if self._ready_event:
+                self._ready_event.set()
 
 global_hotkey = GlobalHotkeyListener()

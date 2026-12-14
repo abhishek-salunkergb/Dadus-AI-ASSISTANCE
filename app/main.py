@@ -8,6 +8,29 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+
+class _NullStream:
+    """Safe no-op stream when launched in Windows GUI subsystem (console=False) without stdout/stderr."""
+    encoding = "utf-8"
+
+    def write(self, _data: str) -> int:
+        return len(_data) if _data else 0
+
+    def writelines(self, lines) -> None:
+        return None
+
+    def flush(self) -> None:
+        return None
+
+    def isatty(self) -> bool:
+        return False
+
+
+if sys.stdout is None:
+    sys.stdout = _NullStream()
+if sys.stderr is None:
+    sys.stderr = _NullStream()
+
 import argparse
 import logging
 import threading
@@ -24,14 +47,15 @@ from app.voice.wakeword import get_wakeword_provider
 from app.ui.web_ui import open_ui
 from app.api.server import app as fastapi_app
 
-# Configure logging
+# Configure logging (ensure log folder exists for frozen/installed runs)
+Path(settings.LOG_FILE).parent.mkdir(parents=True, exist_ok=True)
+_log_handlers = [logging.FileHandler(settings.LOG_FILE, encoding="utf-8")]
+if not getattr(sys, "frozen", False):
+    _log_handlers.insert(0, logging.StreamHandler(sys.stdout))
 logging.basicConfig(
     level=getattr(logging, settings.LOG_LEVEL.upper(), logging.INFO),
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[
-        logging.StreamHandler(sys.stdout),
-        logging.FileHandler(settings.LOG_FILE, encoding="utf-8")
-    ]
+    handlers=_log_handlers
 )
 logger = logging.getLogger("DADUS.Main")
 
@@ -188,10 +212,24 @@ def main() -> None:
         return
     atexit.register(single_instance.release)
 
-    # 2. Initialize environment, database tables, and default tools
+    # 2. Initialize environment, database tables, hub secret, and default tools
     settings.ensure_directories()
+    
     init_db()
     register_default_tools()
+    try:
+        from app.devices.device_manager import device_manager
+        device_manager.get_or_create_hub_secret()
+    except Exception as ex:
+        logger.warning(f"Hub secret bootstrap note: {ex}")
+    if settings.ENABLE_RESUMABLE_EXECUTIVE:
+        try:
+            from app.agent.cognitive_executive import cognitive_executive
+            recovery_summary = cognitive_executive.recover_unfinished_on_startup()
+            if recovery_summary.get("discovered", 0) > 0:
+                logger.info(f"Startup executive checkpoint recovery: {recovery_summary}")
+        except Exception as ex:
+            logger.warning(f"Startup executive recovery warning: {ex}")
 
     logger.info(f"Initialized {settings.PRODUCT_NAME} v1.0.0")
 
@@ -211,6 +249,7 @@ def main() -> None:
         run_cli_mode()
         return
 
+   
     if args.voice or args.mode == "voice":
         server_thread = threading.Thread(
             target=start_api_server,
@@ -255,6 +294,34 @@ def main() -> None:
     voice_service.start()
     global_hotkey.start(lambda: voice_service.trigger_wake_manually())
 
+    uv_config = uvicorn.Config(
+        fastapi_app,
+        host=args.host,
+        port=args.port,
+        log_level="warning",
+        use_colors=not getattr(sys, "frozen", False),
+    )
+    uv_server = uvicorn.Server(uv_config)
+
+    tray_active = False
+    if getattr(sys, "frozen", False):
+        try:
+            from app.system.tray import dadus_tray
+            from app.audio.ducking import audio_ducker
+
+            def _on_gui_tray_exit():
+                logger.info("Shutting down DADUS AI from system tray.")
+                uv_server.should_exit = True
+                voice_service.stop()
+                global_hotkey.stop()
+                audio_ducker.restore()
+                single_instance.release()
+
+            dadus_tray.start(on_exit=_on_gui_tray_exit)
+            tray_active = True
+        except Exception as ex:
+            logger.warning(f"System tray startup note: {ex}")
+
     if not args.no_browser:
         # Schedule browser / window launch after server boots
         def _open_later():
@@ -264,11 +331,38 @@ def main() -> None:
         threading.Thread(target=_open_later, daemon=True).start()
 
     try:
-        start_api_server(args.host, args.port)
+        logger.info(f"Starting DADUS API Server at http://{args.host}:{args.port}")
+        uv_server.run()
     finally:
         voice_service.stop()
         global_hotkey.stop()
+        if tray_active:
+            try:
+                from app.system.tray import dadus_tray
+                dadus_tray.stop()
+            except Exception:
+                pass
         single_instance.release()
 
+
+def _run_with_frozen_guard() -> None:
+    try:
+        main()
+    except Exception as exc:
+        logger.exception(f"Fatal startup error: {exc}")
+        if getattr(sys, "frozen", False) and sys.platform == "win32":
+            try:
+                import ctypes
+                ctypes.windll.user32.MessageBoxW(
+                    0,
+                    f"DADUS AI encountered a startup error:\n{exc}\n\nLogs: {settings.LOG_FILE}",
+                    "DADUS AI - Startup Error",
+                    0x10,
+                )
+            except Exception:
+                pass
+        raise
+
+
 if __name__ == "__main__":
-    main()
+    _run_with_frozen_guard()

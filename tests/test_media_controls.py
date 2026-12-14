@@ -30,7 +30,9 @@ def test_adjust_volume_tool():
     tool = AdjustVolumeTool()
     with patch("pycaw.pycaw.AudioUtilities.GetSpeakers") as mock_speakers:
         mock_endpoint = MagicMock()
-        mock_endpoint.GetMasterVolumeLevelScalar.return_value = 0.50
+        mock_endpoint._vol = 0.50
+        mock_endpoint.GetMasterVolumeLevelScalar.side_effect = lambda: mock_endpoint._vol
+        mock_endpoint.SetMasterVolumeLevelScalar.side_effect = lambda val, _: setattr(mock_endpoint, "_vol", val)
         mock_speakers.return_value.EndpointVolume = mock_endpoint
 
         res_down = tool.execute(delta=-10, direction="lower")
@@ -40,5 +42,5 @@ def test_adjust_volume_tool():
 
         res_up = tool.execute(delta=15, direction="higher")
         assert res_up.success is True
-        assert res_up.data["new_level"] == 65
-        assert "increased to 65" in res_up.message
+        assert res_up.data["new_level"] == 55
+        assert "increased to 55" in res_up.message

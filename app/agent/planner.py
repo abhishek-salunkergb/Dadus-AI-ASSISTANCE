@@ -102,8 +102,19 @@ class TaskPlanner:
         return False
 
     @classmethod
-    def create_plan(cls, text: str) -> Optional[ExecutionPlan]:
+    def create_plan(
+        cls,
+        text: str,
+        device_id: Optional[str] = None,
+        session_context: Optional[Dict[str, Any]] = None,
+    ) -> Optional[ExecutionPlan]:
         """Decompose request into a structured multi-step execution plan."""
+        from app.security.financial_guard import is_financial_transaction_text, record_financial_block
+        is_fin, _ = is_financial_transaction_text(text)
+        if is_fin:
+            record_financial_block("task_planner:create_plan", text)
+            return None
+
         lower = text.lower()
         proj = _extract_project_target(text)
         editor = _extract_editor_target(text)
@@ -176,7 +187,7 @@ class TaskPlanner:
 
         # 4. LLM-Backed Multi-Step DAG Decomposition (when an LLM backend is active)
         if llm_manager.resolve_active_backend() is not None:
-            llm_plan = cls._create_plan_with_llm(text)
+            llm_plan = cls._create_plan_with_llm(text, device_id=device_id, session_context=session_context)
             if llm_plan:
                 return llm_plan
 
@@ -189,7 +200,12 @@ class TaskPlanner:
                 sub_query = re.sub(r"^(?:please\s+|can\s+you\s+|dadus\s+|also\s+)", "", clause, flags=re.IGNORECASE).strip()
                 if not sub_query:
                     continue
-                planned, _ = intent_router.route_intent(sub_query, [])
+                planned, _ = intent_router.route_intent(
+                    sub_query,
+                    [],
+                    session_context=session_context,
+                    device_id=device_id,
+                )
                 if planned and planned.tool_name:
                     step_num = len(discovered_steps) + 1
                     discovered_steps.append(PlanStep(
@@ -208,11 +224,23 @@ class TaskPlanner:
         return None
 
     @classmethod
-    def _create_plan_with_llm(cls, text: str) -> Optional[ExecutionPlan]:
+    def _create_plan_with_llm(
+        cls,
+        text: str,
+        device_id: Optional[str] = None,
+        session_context: Optional[Dict[str, Any]] = None,
+    ) -> Optional[ExecutionPlan]:
         """Uses the active LLM backend to decompose arbitrary compound goals into a validated DAG plan."""
         try:
+            selected_tools = tool_registry.select_tools(
+                query=text,
+                session_context=session_context,
+                device_id=device_id,
+                complexity="complex",
+                max_tools=24,
+            ) or tool_registry.list_tools()
             catalog_lines = []
-            for t in tool_registry.list_tools():
+            for t in selected_tools:
                 schema = t.args_schema.model_json_schema()
                 props = list(schema.get("properties", {}).keys())
                 catalog_lines.append(f"- {t.name}({', '.join(props)}): {t.description}")
@@ -260,7 +288,14 @@ class TaskPlanner:
         return None
 
     @classmethod
-    def execute_plan(cls, plan: ExecutionPlan, user_input: str) -> Tuple[bool, str, List[Dict[str, Any]]]:
+    def execute_plan(
+        cls,
+        plan: ExecutionPlan,
+        user_input: str,
+        session_id: str = "default_session",
+        device_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Tuple[bool, str, List[Dict[str, Any]]]:
         """Execute each step in the plan sequentially with DAG data-piping and verification."""
         results = []
         messages = []
@@ -278,6 +313,18 @@ class TaskPlanner:
 
             # 1. Resolve dynamic argument references (e.g. {{step_1.data.path}} or {{last_step.data.file_path}})
             resolved_args = _resolve_template_val(dict(step.arguments), pipeline_context)
+
+            # 1b. Financial policy check on resolved step before tool execution
+            from app.security.financial_guard import inspect_tool_call_financial_policy, record_financial_block
+            is_fin_step, fin_step_reason = inspect_tool_call_financial_policy(step.tool_name, resolved_args, user_input)
+            if is_fin_step:
+                record_financial_block(f"task_planner:step_{step.step_number}", f"{step.tool_name} {resolved_args}")
+                all_success = False
+                messages.append(fin_step_reason or "Blocked financial transaction step.")
+                results.append({"step": step.step_number, "tool": step.tool_name, "error": "FINANCIAL_ACTION_PROHIBITED", "status": "blocked"})
+                for remaining in plan.steps[plan.steps.index(step) + 1:]:
+                    results.append({"step": remaining.step_number, "tool": remaining.tool_name, "status": "skipped"})
+                break
 
             # 2. Dynamic Auto-piping: If a target parameter is missing but a preceding step produced a path/entity, pipe it forward
             if "last_step" in pipeline_context and isinstance(pipeline_context["last_step"], dict):
@@ -297,10 +344,14 @@ class TaskPlanner:
                             resolved_args["recipient"] = piped_email
 
             logger.info(f"Executing Plan Step {step.step_number}: {step.tool_name} with resolved args={resolved_args}")
+            step_idem = f"{idempotency_key}:step_{step.step_number}" if idempotency_key else None
             res = tool_registry.execute_tool(
                 name=step.tool_name,
                 arguments=resolved_args,
-                user_input=user_input
+                user_input=user_input,
+                session_id=session_id,
+                device_id=device_id,
+                idempotency_key=step_idem,
             )
             step_record = {"step": step.step_number, "tool": step.tool_name, "result": res.to_dict()}
             results.append(step_record)
@@ -310,11 +361,23 @@ class TaskPlanner:
             pipeline_context[step_key] = res.to_dict()
             pipeline_context["last_step"] = res.to_dict()
 
+            if res.confirmation_required:
+                all_success = False
+                step_record["status"] = "requires_confirmation"
+                messages.append(f"Step {step.step_number} requires confirmation: {res.message}")
+                for remaining in plan.steps[plan.steps.index(step) + 1:]:
+                    results.append({"step": remaining.step_number, "tool": remaining.tool_name, "status": "skipped"})
+                break
+
             if not res.success:
                 all_success = False
+                step_record["status"] = "failed"
                 messages.append(f"Step {step.step_number} encountered an issue: {res.message}")
+                for remaining in plan.steps[plan.steps.index(step) + 1:]:
+                    results.append({"step": remaining.step_number, "tool": remaining.tool_name, "status": "skipped"})
                 break
             else:
+                step_record["status"] = "completed"
                 messages.append(res.message)
 
         final_msg = " ".join(messages)

@@ -122,6 +122,7 @@ class _SapiPlaybackEngine:
             except Exception as ex:
                 logger.debug(f"SAPI worker loop error: {ex}")
                 self._is_speaking = False
+                set_speech_active(False)
                 if self._active_done_event:
                     self._active_done_event.set()
                     self._active_done_event = None
@@ -163,7 +164,8 @@ class WindowsSapiTTS(BaseTTS):
         audio_dir = settings.DATA_DIR / "audio"
         audio_dir.mkdir(parents=True, exist_ok=True)
 
-        out_path = destination_path or str(audio_dir / f"response_{int(os.getpid())}.wav")
+        import uuid
+        out_path = destination_path or str(audio_dir / f"response_{os.getpid()}_{uuid.uuid4().hex[:6]}.wav")
 
         try:
             import pythoncom

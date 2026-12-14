@@ -1,12 +1,14 @@
 """Contact management, calling, and messaging tools for DADUS."""
 import os
 import re
+import urllib.parse
 import webbrowser
 import logging
 from typing import List, Optional
 from pydantic import BaseModel, Field
 
-from app.tools.base import BaseTool, ToolResult
+from app.tools.base import BaseTool, ToolResult, ExecutionStatus
+from app.tools.browser import launch_browser_url_verified
 from app.security.permissions import PermissionLevel
 from app.database.database import get_db_context
 from app.database.models import Contact
@@ -130,8 +132,19 @@ class CallContactTool(BaseTool):
     args_schema = CallContactInput
 
     def execute(self, contact_name: str) -> ToolResult:
-        logger.info(f"Executing call_contact for '{contact_name}'")
-        matches = find_matching_contacts(contact_name)
+        clean_query = (contact_name or "").strip()
+        if not clean_query:
+            return ToolResult(
+                tool_name=self.name,
+                success=True,
+                execution_status=ExecutionStatus.ACCEPTED,
+                message="Boss, who would you like me to call?",
+                needs_clarification=True,
+                clarification_type="contact_choice",
+                options=[],
+            )
+        logger.info(f"Executing call_contact for '{clean_query}'")
+        matches = find_matching_contacts(clean_query)
 
         # Case 1: No contact found
         if not matches:
@@ -166,19 +179,38 @@ class CallContactTool(BaseTool):
         contact = matches[0]
         phone = contact.phone or ""
         clean_phone = re.sub(r"[^\d+]", "", phone)
+        digits_only = re.sub(r"\D", "", clean_phone)
 
-        # Trigger Windows system dialer / Phone Link via tel: protocol
-        if clean_phone:
-            try:
-                os.startfile(f"tel:{clean_phone}")
-            except Exception as ex:
-                logger.warning(f"Could not open tel: protocol for {clean_phone}: {ex}")
+        if len(digits_only) < 7:
+            return ToolResult(
+                tool_name=self.name,
+                success=False,
+                execution_status=ExecutionStatus.FAILED,
+                message=f"Boss, {contact.name} does not have a valid phone number saved.",
+                error="INVALID_PHONE_NUMBER",
+                data={"contact": contact.to_dict()}
+            )
+
+        tel_uri = f"tel:{clean_phone}"
+        try:
+            os.startfile(tel_uri)
+        except Exception as ex:
+            logger.error(f"Failed to launch dialer for {contact.name}: {ex}")
+            return ToolResult(
+                tool_name=self.name,
+                success=False,
+                execution_status=ExecutionStatus.FAILED,
+                message=f"Boss, I couldn't launch the phone dialer for {contact.name} ({ex}).",
+                error=str(ex),
+                data={"contact": contact.to_dict(), "tel_uri": tel_uri}
+            )
 
         return ToolResult(
             tool_name=self.name,
             success=True,
-            message=f"Calling {contact.name} ({contact.phone}) now, boss.",
-            data={"contact": contact.to_dict(), "tel_uri": f"tel:{clean_phone}"}
+            execution_status=ExecutionStatus.STARTED,
+            message=f"Launched phone dialer for {contact.name} ({contact.phone}), boss.",
+            data={"contact": contact.to_dict(), "tel_uri": tel_uri, "call_connected": False}
         )
 
 
@@ -229,19 +261,39 @@ class MessageContactTool(BaseTool):
 
         contact = matches[0]
         clean_phone = re.sub(r"[^\d]", "", contact.phone or "")
-        
-        # Open WhatsApp Web or application chat
-        wa_url = f"https://wa.me/{clean_phone}" if clean_phone else "https://web.whatsapp.com"
-        try:
-            webbrowser.open(wa_url)
-        except Exception as ex:
-            logger.warning(f"Could not open WhatsApp URL {wa_url}: {ex}")
+        if len(clean_phone) < 7:
+            return ToolResult(
+                tool_name=self.name,
+                success=False,
+                execution_status=ExecutionStatus.FAILED,
+                message=f"Boss, {contact.name} does not have a valid phone number for WhatsApp.",
+                error="INVALID_PHONE_NUMBER",
+                data={"contact": contact.to_dict()}
+            )
 
+        wa_url = f"https://wa.me/{clean_phone}"
+        if message_text and message_text.strip():
+            encoded_msg = urllib.parse.quote(message_text.strip())
+            wa_url = f"{wa_url}?text={encoded_msg}"
+
+        ok, status, err = launch_browser_url_verified(wa_url)
+        if not ok:
+            return ToolResult(
+                tool_name=self.name,
+                success=False,
+                execution_status=status,
+                message=f"Boss, I couldn't open WhatsApp for {contact.name} ({err}).",
+                error=err or "WHATSAPP_LAUNCH_FAILED",
+                data={"contact": contact.to_dict(), "url": wa_url}
+            )
+
+        msg_note = " with your drafted message" if (message_text and message_text.strip()) else ""
         return ToolResult(
             tool_name=self.name,
             success=True,
-            message=f"Opening chat with {contact.name}, boss.",
-            data={"contact": contact.to_dict(), "url": wa_url}
+            execution_status=ExecutionStatus.STARTED,
+            message=f"Opened WhatsApp chat with {contact.name}{msg_note}, boss (not sent automatically).",
+            data={"contact": contact.to_dict(), "url": wa_url, "sent": False}
         )
 
 
@@ -320,7 +372,7 @@ class DeleteContactInput(BaseModel):
 class DeleteContactTool(BaseTool):
     name = "delete_contact"
     description = "Removes a contact from the address book."
-    permission_level = PermissionLevel.SAFE
+    permission_level = PermissionLevel.CONFIRMATION_REQUIRED
     args_schema = DeleteContactInput
 
     def execute(self, contact_name_or_id: str) -> ToolResult:
@@ -331,25 +383,50 @@ class DeleteContactTool(BaseTool):
                 target = db.query(Contact).filter(Contact.id == int(query)).first()
             if not target:
                 matches = find_matching_contacts(query)
-                if matches:
-                    target = db.query(Contact).filter(Contact.id == matches[0].id).first()
+                exact = [m for m in matches if m.name.strip().lower() == query.lower()]
+                chosen_pool = exact or matches
+                if len(chosen_pool) > 1:
+                    opts = [f"{m.id}: {m.name} ({m.phone or m.email or 'no details'})" for m in chosen_pool[:6]]
+                    return ToolResult(
+                        tool_name=self.name,
+                        success=False,
+                        execution_status=ExecutionStatus.ACCEPTED,
+                        message=f"Boss, multiple contacts match '{query}'. Which one should I delete? {', '.join(opts)}",
+                        needs_clarification=True,
+                        clarification_type="contact_delete_choice",
+                        options=opts,
+                    )
+                if chosen_pool:
+                    target = db.query(Contact).filter(Contact.id == chosen_pool[0].id).first()
 
             if not target:
                 return ToolResult(
                     tool_name=self.name,
                     success=False,
+                    execution_status=ExecutionStatus.FAILED,
                     message=f"Boss, I couldn't find '{contact_name_or_id}' in your contacts to delete.",
                     error="CONTACT_NOT_FOUND"
                 )
 
             name = target.name
+            cid = target.id
             db.delete(target)
             db.commit()
+            still_there = db.query(Contact).filter(Contact.id == cid).first()
+            if still_there is not None:
+                return ToolResult(
+                    tool_name=self.name,
+                    success=False,
+                    execution_status=ExecutionStatus.FAILED,
+                    message=f"Boss, failed to verify deletion of contact '{name}'.",
+                    error="DELETE_VERIFICATION_FAILED",
+                )
             return ToolResult(
                 tool_name=self.name,
                 success=True,
+                execution_status=ExecutionStatus.VERIFIED,
                 message=f"Deleted {name} from your contacts, boss.",
-                data={"deleted_contact": name}
+                data={"deleted_contact": name, "id": cid}
             )
 
 

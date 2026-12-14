@@ -125,6 +125,11 @@ class AdbBridge:
 
     def dial_phone(self, phone_number: str, serial: Optional[str] = None) -> bool:
         """Launches Android native phone dialer with specified number."""
+        from app.security.financial_guard import is_financial_transaction_text, record_financial_block
+        is_fin, _ = is_financial_transaction_text(phone_number)
+        if is_fin:
+            record_financial_block("adb_bridge:dial_phone", phone_number)
+            return False
         clean_num = re.sub(r"[^\d\+]", "", phone_number)
         args = []
         if serial:
@@ -144,13 +149,46 @@ class AdbBridge:
         return out is not None
 
     def launch_package(self, package_name: str, serial: Optional[str] = None) -> bool:
-        """Launches an Android application by package name (e.g. com.whatsapp, com.spotify.music)."""
+        """Launches an Android application by package name (blocks financial/UPI packages)."""
+        from app.security.financial_guard import BLOCKED_FINANCIAL_PACKAGES, is_financial_transaction_text, record_financial_block
+        pkg_clean = (package_name or "").strip().lower()
+        is_fin, _ = is_financial_transaction_text(pkg_clean)
+        blocked_substrings = (".upi", "upi.", "bank", "wallet", "paisa", "paytm", "phonepe", "bharatpe", "spay", "slice")
+        if pkg_clean in BLOCKED_FINANCIAL_PACKAGES or is_fin or any(tok in pkg_clean for tok in blocked_substrings):
+            record_financial_block("adb_bridge:launch_package", package_name)
+            return False
         args = []
         if serial:
             args.extend(["-s", serial])
         args.extend(["shell", "monkey", "-p", package_name, "-c", "android.intent.category.LAUNCHER", "1"])
         out = self._run_cmd(args)
         return out is not None
+
+    def get_device_details(self, serial: Optional[str] = None) -> Dict[str, Any]:
+        """Inspect actual manufacturer, model, Android version, API level, and OxygenOS/build info via ADB."""
+        def _prop(name: str) -> Optional[str]:
+            args = ["-s", serial] if serial else []
+            args.extend(["shell", "getprop", name])
+            val = self._run_cmd(args)
+            return val.strip() if val and val.strip() else None
+
+        sdk_raw = _prop("ro.build.version.sdk")
+        try:
+            sdk_int = int(sdk_raw) if sdk_raw else None
+        except ValueError:
+            sdk_int = None
+
+        return {
+            "serial": serial,
+            "manufacturer": _prop("ro.product.manufacturer"),
+            "brand": _prop("ro.product.brand"),
+            "model": _prop("ro.product.model"),
+            "device": _prop("ro.product.device"),
+            "android_version": _prop("ro.build.version.release"),
+            "sdk_int": sdk_int,
+            "oxygen_os_version": _prop("ro.oxygen.version") or _prop("ro.rom.version"),
+            "display_id": _prop("ro.build.display.id"),
+        }
 
     def get_battery_level(self, serial: Optional[str] = None) -> Optional[int]:
         """Reads real battery percentage from connected Android device."""

@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, time as dtime
 from typing import Optional, List, Tuple, Dict, Any
 from pydantic import BaseModel, Field
 
-from app.tools.base import BaseTool, ToolResult
+from app.tools.base import BaseTool, ToolResult, ExecutionStatus
 from app.security.permissions import PermissionLevel
 from app.database.database import get_db_context
 from app.database.models import Alarm
@@ -94,8 +94,8 @@ def parse_natural_alarm_time(time_str: str) -> Tuple[Optional[datetime], Optiona
     if hour is None:
         return None, f"Boss, I couldn't understand '{time_str}'. Please tell me a time like '6 AM', '7:30 PM', or 'in 15 minutes'."
 
-    # Validate hour bounds
-    if hour > 24 or (hour > 12 and ampm in ["am", "pm"]):
+    # Validate hour bounds (24-hour clock max 23, 12-hour clock max 12 with AM/PM)
+    if hour > 23 or (hour > 12 and ampm in ["am", "pm"]):
         return None, f"Boss, '{time_str}' is not a valid time. Hours must be between 1 and 12 with AM/PM, or 0 and 23."
 
     # Convert 12-hour format with AM/PM or contextual morning/evening
@@ -326,10 +326,21 @@ class CancelAlarmTool(BaseTool):
                 if cancel_all:
                     scheduled = db.query(Alarm).filter(Alarm.status == "scheduled").all()
                     if not scheduled:
-                        return ToolResult(tool_name=self.name, success=True, message="Boss, you don't have any scheduled alarms to cancel.", data={"cancelled_count": 0})
+                        return ToolResult(
+                            tool_name=self.name,
+                            success=False,
+                            execution_status=ExecutionStatus.FAILED,
+                            message="Boss, you don't have any scheduled alarms to cancel.",
+                            error="ALARM_NOT_FOUND",
+                            data={"cancelled_count": 0},
+                        )
+                    cancelled_ids = [a.id for a in scheduled]
                     for a in scheduled:
                         a.status = "cancelled"
                     db.flush()
+                    remaining = db.query(Alarm).filter(Alarm.id.in_(cancelled_ids), Alarm.status == "scheduled").count()
+                    if remaining != 0:
+                        return ToolResult(tool_name=self.name, success=False, execution_status=ExecutionStatus.FAILED, message="Boss, failed to cancel all scheduled alarms.", error="CANCEL_VERIFICATION_FAILED")
                     try:
                         from app.productivity.alarm_daemon import alarm_daemon
                         alarm_daemon.notify_change()
@@ -338,37 +349,88 @@ class CancelAlarmTool(BaseTool):
                     return ToolResult(
                         tool_name=self.name,
                         success=True,
+                        execution_status=ExecutionStatus.VERIFIED,
                         message=f"Boss, I've cancelled all {len(scheduled)} scheduled alarms.",
-                        data={"cancelled_count": len(scheduled)}
+                        data={"cancelled_count": len(scheduled), "cancelled_ids": cancelled_ids},
                     )
 
-                target_alarm = None
-                if alarm_id:
-                    target_alarm = db.query(Alarm).filter(Alarm.id == alarm_id, Alarm.status == "scheduled").first()
-                elif time:
-                    parsed_dt, _ = parse_natural_alarm_time(time)
+                matches = []
+                if alarm_id is not None:
+                    exact = db.query(Alarm).filter(Alarm.id == alarm_id, Alarm.status == "scheduled").first()
+                    if not exact:
+                        return ToolResult(
+                            tool_name=self.name,
+                            success=False,
+                            execution_status=ExecutionStatus.FAILED,
+                            message=f"Boss, I couldn't find scheduled alarm #{alarm_id}.",
+                            error="ALARM_NOT_FOUND",
+                            data={"cancelled": False},
+                        )
+                    matches = [exact]
+                elif time and str(time).strip():
+                    key = str(time).strip()
+                    parsed_dt, _ = parse_natural_alarm_time(key)
                     if parsed_dt:
-                        target_alarm = db.query(Alarm).filter(
+                        matches = db.query(Alarm).filter(
                             Alarm.status == "scheduled",
                             Alarm.target_time >= parsed_dt - timedelta(minutes=5),
-                            Alarm.target_time <= parsed_dt + timedelta(minutes=5)
-                        ).first()
+                            Alarm.target_time <= parsed_dt + timedelta(minutes=5),
+                        ).order_by(Alarm.target_time.asc()).all()
+                    if not matches:
+                        # Exact case-insensitive label match first, then substring label match
+                        all_sched = db.query(Alarm).filter(Alarm.status == "scheduled").order_by(Alarm.target_time.asc()).all()
+                        exact_lbl = [a for a in all_sched if (a.label or "").strip().lower() == key.lower()]
+                        matches = exact_lbl or [a for a in all_sched if key.lower() in (a.label or "").lower()]
+                    if not matches:
+                        return ToolResult(
+                            tool_name=self.name,
+                            success=False,
+                            execution_status=ExecutionStatus.FAILED,
+                            message=f"Boss, I couldn't find any scheduled alarm matching '{key}'.",
+                            error="ALARM_NOT_FOUND",
+                            data={"cancelled": False},
+                        )
+                else:
+                    matches = db.query(Alarm).filter(Alarm.status == "scheduled").order_by(Alarm.target_time.asc()).all()
+                    if not matches:
+                        return ToolResult(
+                            tool_name=self.name,
+                            success=False,
+                            execution_status=ExecutionStatus.FAILED,
+                            message="Boss, there are no active alarms scheduled to cancel.",
+                            error="ALARM_NOT_FOUND",
+                            data={"cancelled": False},
+                        )
 
-                if not target_alarm:
-                    # Cancel the next upcoming scheduled alarm
-                    target_alarm = db.query(Alarm).filter(Alarm.status == "scheduled").order_by(Alarm.target_time.asc()).first()
-
-                if not target_alarm:
+                if len(matches) > 1:
+                    opts = [f"{a.id}: {a.label} ({format_alarm_time(a.target_time)})" for a in matches[:6]]
                     return ToolResult(
                         tool_name=self.name,
-                        success=True,
-                        message="Boss, there are no active alarms scheduled to cancel.",
-                        data={"cancelled": False}
+                        success=False,
+                        execution_status=ExecutionStatus.ACCEPTED,
+                        message=f"Boss, multiple scheduled alarms match. Which one should I cancel? {', '.join(opts)}",
+                        needs_clarification=True,
+                        clarification_type="alarm_choice",
+                        options=opts,
+                    )
+
+                target_alarm = matches[0]
+                if target_alarm.status != "scheduled":
+                    return ToolResult(
+                        tool_name=self.name,
+                        success=False,
+                        execution_status=ExecutionStatus.FAILED,
+                        message="Boss, that alarm is no longer scheduled.",
+                        error="ALARM_NOT_FOUND",
                     )
 
                 target_alarm.status = "cancelled"
                 fmt = format_alarm_time(target_alarm.target_time)
+                aid = target_alarm.id
                 db.flush()
+                recheck = db.query(Alarm).filter(Alarm.id == aid).first()
+                if not recheck or recheck.status != "cancelled":
+                    return ToolResult(tool_name=self.name, success=False, execution_status=ExecutionStatus.FAILED, message="Boss, alarm cancellation could not be verified.", error="CANCEL_VERIFICATION_FAILED")
                 try:
                     from app.productivity.alarm_daemon import alarm_daemon
                     alarm_daemon.notify_change()
@@ -377,8 +439,9 @@ class CancelAlarmTool(BaseTool):
                 return ToolResult(
                     tool_name=self.name,
                     success=True,
-                    message=f"Boss, I've cancelled your alarm for {fmt}.",
-                    data={"cancelled": True, "alarm_id": target_alarm.id}
+                    execution_status=ExecutionStatus.VERIFIED,
+                    message=f"Boss, I've cancelled your alarm '{recheck.label}' for {fmt}.",
+                    data={"cancelled": True, "alarm_id": aid, "label": recheck.label},
                 )
         except Exception as exc:
             logger.exception(f"Error cancelling alarm: {exc}")
@@ -406,13 +469,38 @@ class ModifyAlarmTool(BaseTool):
                 return ToolResult(tool_name=self.name, success=False, message=error_msg, error="INVALID_TIME")
 
             with get_db_context() as db:
-                if alarm_id:
+                if alarm_id is not None:
                     alarm = db.query(Alarm).filter(Alarm.id == alarm_id, Alarm.status == "scheduled").first()
+                    if not alarm:
+                        return ToolResult(
+                            tool_name=self.name,
+                            success=False,
+                            execution_status=ExecutionStatus.FAILED,
+                            message=f"Boss, scheduled alarm #{alarm_id} was not found to modify.",
+                            error="NOT_FOUND",
+                        )
                 else:
-                    alarm = db.query(Alarm).filter(Alarm.status == "scheduled").order_by(Alarm.target_time.asc()).first()
-
-                if not alarm:
-                    return ToolResult(tool_name=self.name, success=False, message="Boss, no active alarm was found to modify.", error="NOT_FOUND")
+                    scheduled = db.query(Alarm).filter(Alarm.status == "scheduled").order_by(Alarm.target_time.asc()).all()
+                    if not scheduled:
+                        return ToolResult(
+                            tool_name=self.name,
+                            success=False,
+                            execution_status=ExecutionStatus.FAILED,
+                            message="Boss, no active alarm was found to modify.",
+                            error="NOT_FOUND",
+                        )
+                    if len(scheduled) > 1:
+                        opts = [f"{a.id}: {a.label} ({format_alarm_time(a.target_time)})" for a in scheduled[:6]]
+                        return ToolResult(
+                            tool_name=self.name,
+                            success=False,
+                            execution_status=ExecutionStatus.ACCEPTED,
+                            message=f"Boss, you have multiple scheduled alarms. Which one should I modify? {', '.join(opts)}",
+                            needs_clarification=True,
+                            clarification_type="alarm_choice",
+                            options=opts,
+                        )
+                    alarm = scheduled[0]
 
                 alarm.target_time = target_dt
                 if new_label:
@@ -430,6 +518,7 @@ class ModifyAlarmTool(BaseTool):
             return ToolResult(
                 tool_name=self.name,
                 success=True,
+                execution_status=ExecutionStatus.VERIFIED,
                 message=f"Boss, I've updated your alarm to {fmt}.",
                 data={"alarm": alarm_data}
             )

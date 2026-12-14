@@ -20,13 +20,16 @@ class WindowsAutostartManager:
     @classmethod
     def get_launch_command(cls, tray_mode: bool = True) -> str:
         """Constructs the executable command line for startup."""
+        flag = "--tray" if tray_mode else ""
+        if getattr(sys, "frozen", False):
+            return f'"{sys.executable}" {flag}'.strip()
+
         python_exe = sys.executable
         # If pythonw.exe exists in the same directory, prefer it for silent background launch
         pythonw = Path(python_exe).parent / "pythonw.exe"
         runner_exe = str(pythonw) if pythonw.exists() else python_exe
 
         run_script = Path(__file__).resolve().parent.parent.parent / "run.py"
-        flag = "--tray" if tray_mode else ""
         return f'"{runner_exe}" "{run_script}" {flag}'.strip()
 
     @classmethod

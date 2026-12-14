@@ -41,10 +41,16 @@ class ClarificationEngine:
         clean = user_reply.strip()
         lower = clean.lower()
 
-        # 1. Exact match
+        # 1. Exact option match (highest priority)
         for opt in options:
             if opt.lower() == lower:
                 return opt
+
+        # 1b. Leading numeric ID match for formatted "<id>: <label>" options (prevents ID-vs-ordinal collision)
+        if re.fullmatch(r"\d+", clean):
+            for opt in options:
+                if re.match(rf"^\s*{re.escape(clean)}\s*:", opt):
+                    return opt
 
         # 2. Relative selection ("the other one", "the other app", "the alternative", "the other option")
         if re.search(r"\b(?:the\s+other(?:\s+(?:one|app|application|option))?|alternative)\b", lower):
@@ -95,8 +101,26 @@ class ClarificationEngine:
         ctype = pending.clarification_type or ""
         if ctype == "contact_choice":
             args["contact_name"] = chosen_option
+        elif ctype == "contact_delete_choice":
+            m_id = re.match(r"^\s*(\d+)\s*:", chosen_option)
+            args["contact_name_or_id"] = m_id.group(1) if m_id else chosen_option
+        elif ctype == "alarm_choice":
+            m_id = re.match(r"^\s*(\d+)\s*:", chosen_option)
+            if m_id:
+                args["alarm_id"] = int(m_id.group(1))
+                args.pop("time", None)
+                args.pop("cancel_all", None)
+        elif ctype == "reminder_choice":
+            m_id = re.match(r"^\s*(\d+)\s*:", chosen_option)
+            args["reminder_id_or_title"] = m_id.group(1) if m_id else chosen_option
+        elif ctype == "task_choice":
+            m_id = re.match(r"^\s*(\d+)\s*:", chosen_option)
+            args["task_id_or_title"] = m_id.group(1) if m_id else chosen_option
         elif ctype == "app_choice":
-            args["application"] = chosen_option
+            if "app_name" in args:
+                args["app_name"] = chosen_option
+            else:
+                args["application"] = chosen_option
         elif ctype == "file_choice":
             args["path"] = chosen_option
         elif ctype == "video_choice":
@@ -131,14 +155,41 @@ class ClarificationEngine:
         clean_text = user_input.strip().rstrip(".?!")
         lower_input = clean_text.lower()
 
-        # 1. Cancellation
-        if cls.is_cancellation(lower_input):
-            return None, None, "Understood, boss. Cancelled.", False
+        # 1. If pending options already contain an exact match or leading-ID match, resolve selection before cancellation check
+        if pending.options and cls.resolve_selection(clean_text, pending.options):
+            chosen = cls.resolve_selection(clean_text, pending.options)
+            tool_name, args = cls.apply_resolution(pending, chosen)
+            return tool_name, args, None, True
 
+        # 2. Cancellation (only if concise or doesn't carry a clear title slot)
         ctype = pending.clarification_type or "app_choice"
         target_tool = pending.tool_name
+        if ctype not in ("reminder_title", "event_title", "song_choice", "spotify_song_choice", "video_choice"):
+            if cls.is_cancellation(lower_input):
+                return None, None, "Understood, boss. Cancelled.", False
+        else:
+            if lower_input in ("no", "nope", "cancel", "nevermind", "never mind", "stop", "abort", "drop it", "don't", "dont", "nothing"):
+                return None, None, "Understood, boss. Cancelled.", False
 
-        # 2. Free-form song search prompts
+        # 2. Free-form slot fill clarifications (missing title or time)
+        if ctype in ("reminder_title", "reminder_time", "event_title", "event_time", "alarm_time"):
+            slot_val = re.sub(r"^(?:actually|it'?s|for|at|to|named|called|remind me to)[,\s]+", "", clean_text, flags=re.IGNORECASE).strip(" .?!'\"")
+            if not slot_val:
+                return None, None, "Boss, please provide the missing details so I can finish that for you.", False
+            args = dict(pending.arguments)
+            if ctype == "reminder_title":
+                args["title"] = slot_val
+            elif ctype == "reminder_time":
+                args["time"] = slot_val
+            elif ctype == "event_title":
+                args["title"] = slot_val
+            elif ctype == "event_time":
+                args["start_time"] = slot_val
+            elif ctype == "alarm_time":
+                args["time"] = slot_val
+            return target_tool, args, None, True
+
+        # 3. Free-form song search prompts
         if ctype in ["song_choice", "spotify_song_choice"]:
             song_query = clean_text
             song_query = re.sub(r"^(?:ok|okay|yeah|yes|sure|hey dadus|dadus|please)[,\s]+", "", song_query, flags=re.IGNORECASE)
@@ -155,6 +206,16 @@ class ClarificationEngine:
             show_query = re.sub(r"^(?:please\s+)?(?:watch|search for|search|play)\s+", "", show_query, flags=re.IGNORECASE).strip(" .?!'\"")
             args = dict(pending.arguments)
             args["query"] = show_query
+            return target_tool, args, None, True
+
+        # 3b. Free-form app or contact choice when options are empty (e.g., bare "open" / "call")
+        if ctype == "app_choice" and not pending.options and clean_text:
+            args = dict(pending.arguments)
+            args["app_name" if "app_name" in args else "application"] = clean_text
+            return target_tool, args, None, True
+        if ctype == "contact_choice" and not pending.options and clean_text:
+            args = dict(pending.arguments)
+            args["contact_name"] = clean_text
             return target_tool, args, None, True
 
         # 4. Standard selection across options (contacts, apps, files, etc.)

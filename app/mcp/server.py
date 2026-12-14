@@ -28,7 +28,11 @@ class MCPServer:
         self.version = MCP_SERVER_VERSION
         self.protocol_version = MCP_PROTOCOL_VERSION
 
-    def handle_request(self, request_data: Dict[str, Any]) -> Dict[str, Any]:
+    def handle_request(
+        self,
+        request_data: Dict[str, Any],
+        authenticated_device_id: Optional[str] = None
+    ) -> Dict[str, Any]:
         """Process a JSON-RPC 2.0 MCP request and return response."""
         req_id = request_data.get("id")
         method = request_data.get("method", "")
@@ -57,40 +61,70 @@ class MCPServer:
         if method == "ping":
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
-        # 3. List Tools
+        # 3. List Tools (delegated to central ToolRegistry with device, runtime-state & optional domain/query filtering)
         if method == "tools/list":
-            tools_list = []
-            for tool in tool_registry.list_tools():
-                tools_list.append({
-                    "name": tool.name,
-                    "description": tool.description,
-                    "inputSchema": tool.args_schema.model_json_schema()
-                })
+            list_params = params if isinstance(params, dict) else {}
+            query_hint = list_params.get("query") or list_params.get("intent")
+            domain_hint = list_params.get("domain")
+            max_tools_hint = list_params.get("max_tools")
+            if isinstance(max_tools_hint, bool) or not isinstance(max_tools_hint, int):
+                max_tools_hint = None
+            effective_device_id = authenticated_device_id or "host_windows_pc"
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {"tools": tools_list}
+                "result": {
+                    "tools": tool_registry.get_mcp_tools(
+                        device_id=effective_device_id,
+                        query=str(query_hint) if query_hint else None,
+                        domain=str(domain_hint) if domain_hint else None,
+                        max_tools=max_tools_hint,
+                        respect_runtime_state=True,
+                    )
+                },
             }
 
         # 4. Call Tool
         if method == "tools/call":
+            if not isinstance(params, dict):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid 'params' object for tools/call"}
+                }
             tool_name = params.get("name")
             tool_args = params.get("arguments", {})
 
-            if not tool_name:
+            if not tool_name or not isinstance(tool_name, str):
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "error": {"code": -32602, "message": "Missing 'name' in tool call parameters"}
                 }
+            if not isinstance(tool_args, dict):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "'arguments' must be a JSON object"}
+                }
 
-            # Enforces DADUS permission layer
+            session_id = str(params.get("session_id") or "mcp_session")
+            idem_key = params.get("idempotency_key") or params.get("idempotencyKey")
+            # Derive device identity strictly from authenticated transport context, never untrusted params
+            effective_device_id = authenticated_device_id or "host_windows_pc"
+
+            # Enforces DADUS permission, validation, capability, and confirmation policy (never bypassed by callers)
             res = tool_registry.execute_tool(
                 name=tool_name,
                 arguments=tool_args,
-                user_input=f"[MCP Call: {tool_name}]"
+                user_input=f"[MCP Call: {tool_name}]",
+                bypass_confirmation=False,
+                session_id=session_id,
+                device_id=effective_device_id,
+                idempotency_key=str(idem_key) if idem_key else None,
             )
 
+            exec_status = res.execution_status.value if hasattr(res.execution_status, "value") else str(res.execution_status)
             content = [{
                 "type": "text",
                 "text": res.message or (res.error if res.error else "")
@@ -101,13 +135,23 @@ class MCPServer:
                     "text": json.dumps(res.data)
                 })
 
+            result_payload: Dict[str, Any] = {
+                "content": content,
+                "isError": (not res.success) and not bool(res.needs_clarification) or bool(res.confirmation_required),
+                "executionStatus": exec_status,
+            }
+            if res.confirmation_required:
+                result_payload["confirmationRequired"] = True
+                result_payload["confirmationId"] = res.confirmation_id
+            if res.needs_clarification:
+                result_payload["needsClarification"] = True
+                result_payload["clarificationType"] = res.clarification_type
+                result_payload["options"] = res.options or []
+
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {
-                    "content": content,
-                    "isError": not res.success
-                }
+                "result": result_payload,
             }
 
         # Unknown method

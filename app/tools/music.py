@@ -12,10 +12,11 @@ import logging
 from typing import Optional, List, Dict, Any, Tuple
 from pydantic import BaseModel, Field
 
-from app.tools.base import BaseTool, ToolResult
+from app.tools.base import BaseTool, ToolResult, ExecutionStatus
 from app.security.permissions import PermissionLevel
 from app.tools.apps import AppDetector
-from app.tools.browser import launch_browser_url
+from app.tools.browser import launch_browser_url, launch_browser_url_verified
+from app.tools.media import is_system_audio_rendering
 from app.memory.memory import memory_store
 
 logger = logging.getLogger("DADUS.Music")
@@ -112,91 +113,131 @@ class MusicManager:
     """Detects available music applications and executes outcome-oriented playback."""
 
     @classmethod
-    def get_available_music_apps(cls) -> List[str]:
-        """Check which music services or applications are available."""
-        available = []
-
-        # Check Spotify app or protocol
+    def is_spotify_installed(cls) -> bool:
+        """Check whether Spotify desktop application is actually installed."""
         spotify_info = AppDetector.find_app("spotify")
-        if spotify_info or os.path.exists(os.path.expandvars(r"%APPDATA%\Spotify\Spotify.exe")):
-            available.append("Spotify")
-        else:
-            available.append("Spotify")
+        if spotify_info and spotify_info.source != "protocol":
+            return True
+        return os.path.exists(os.path.expandvars(r"%APPDATA%\Spotify\Spotify.exe"))
 
-        # YouTube is accessible via browser
+    @classmethod
+    def get_available_music_apps(cls) -> List[str]:
+        """Return genuinely installed music applications plus supported online services."""
+        available = []
+        if cls.is_spotify_installed():
+            available.append("Spotify")
+        # YouTube is an online service accessible via browser
         available.append("YouTube")
         return available
 
     @classmethod
     def play_track(cls, song: str, application: str, result_index: int = 0) -> ToolResult:
         """
-        Execute actual track playback on the chosen application.
-        Resolves direct video on YouTube and starts playback immediately.
+        Execute track playback on the chosen application and inspect audio/launch signals.
+        Never fabricates verified=True if playback cannot be confirmed.
         """
         app_clean = application.strip().lower()
         encoded_query = urllib.parse.quote_plus(song)
 
         if "spotify" in app_clean:
-            spotify_installed = AppDetector.find_app("spotify") is not None
-            if spotify_installed:
+            if cls.is_spotify_installed():
                 try:
                     uri = f"spotify:search:{encoded_query}"
                     os.startfile(uri)
                     return ToolResult(
                         tool_name="play_music",
                         success=True,
+                        execution_status=ExecutionStatus.STARTED,
                         message=f"Opening Spotify and playing {song}.",
-                        data={"application": "Spotify", "song": song, "uri": uri, "verified": True}
+                        data={
+                            "application": "Spotify",
+                            "song": song,
+                            "uri": uri,
+                            "installed": True,
+                            "audio_rendering": is_system_audio_rendering(),
+                            "verified": False
+                        }
                     )
                 except Exception as ex:
                     logger.warning(f"Spotify URI protocol failed: {ex}")
 
             # Fallback to Spotify Web player
             web_url = f"https://open.spotify.com/search/{encoded_query}"
-            launch_browser_url(web_url)
+            ok = launch_browser_url(web_url)
+            if not ok:
+                return ToolResult(
+                    tool_name="play_music",
+                    success=False,
+                    execution_status=ExecutionStatus.FAILED,
+                    message=f"Boss, I couldn't open Spotify for '{song}'.",
+                    error="SPOTIFY_LAUNCH_FAILED"
+                )
+            audio_active = is_system_audio_rendering()
             return ToolResult(
                 tool_name="play_music",
                 success=True,
+                execution_status=ExecutionStatus.VERIFIED if audio_active else ExecutionStatus.STARTED,
                 message=f"Opening Spotify and playing {song}.",
-                data={"application": "Spotify", "song": song, "url": web_url, "verified": True}
+                data={
+                    "application": "Spotify",
+                    "song": song,
+                    "url": web_url,
+                    "installed": False,
+                    "audio_rendering": audio_active,
+                    "verified": audio_active
+                }
             )
 
         elif "youtube" in app_clean:
-            # 1. Resolve actual best video result directly
             watch_url, resolved_title = YouTubeResolver.resolve_best_video(song, index=result_index)
-
             if not watch_url:
-                # Direct search fallback
                 watch_url = f"https://www.youtube.com/results?search_query={encoded_query}"
 
-            # 2. Launch directly in default browser with autoplay parameter
-            launch_browser_url(watch_url)
+            ok = launch_browser_url(watch_url)
+            if not ok:
+                return ToolResult(
+                    tool_name="play_music",
+                    success=False,
+                    execution_status=ExecutionStatus.FAILED,
+                    message=f"Boss, I couldn't launch YouTube for '{song}'.",
+                    error="YOUTUBE_LAUNCH_FAILED"
+                )
 
-            # 3. Verify actual outcome
+            audio_active = is_system_audio_rendering()
             title_text = resolved_title if resolved_title and resolved_title.lower() != song.lower() else song
             return ToolResult(
                 tool_name="play_music",
                 success=True,
+                execution_status=ExecutionStatus.VERIFIED if audio_active else ExecutionStatus.STARTED,
                 message=f"Playing {song} on YouTube, Boss.",
                 data={
                     "application": "YouTube",
                     "song": song,
                     "title": title_text,
                     "url": watch_url,
-                    "verified": True,
+                    "audio_rendering": audio_active,
+                    "verified": audio_active,
                     "result_index": result_index
                 }
             )
 
         else:
-            # Generic browser music search
             search_url = f"https://www.google.com/search?q={encoded_query}+song"
-            launch_browser_url(search_url)
+            ok = launch_browser_url(search_url)
+            if not ok:
+                return ToolResult(
+                    tool_name="play_music",
+                    success=False,
+                    execution_status=ExecutionStatus.FAILED,
+                    message=f"Boss, I couldn't open music search for '{song}'.",
+                    error="MUSIC_SEARCH_FAILED"
+                )
             return ToolResult(
                 tool_name="play_music",
                 success=True,
+                execution_status=ExecutionStatus.STARTED,
                 message=f"Opening music search for {song}.",
-                data={"application": application, "song": song, "url": search_url, "verified": True}
+                data={"application": application, "song": song, "url": search_url, "verified": False}
             )
 
 
@@ -253,6 +294,7 @@ class PlayMusicTool(BaseTool):
             return ToolResult(
                 tool_name=self.name,
                 success=True,
+                execution_status=ExecutionStatus.ACCEPTED,
                 message=f"Boss, I found {options_str}. Which one should I use?",
                 needs_clarification=True,
                 options=available_apps,

@@ -4,7 +4,7 @@ import logging
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel, Field
 
-from app.tools.base import BaseTool, ToolResult
+from app.tools.base import BaseTool, ToolResult, ExecutionStatus
 from app.security.permissions import PermissionLevel
 from app.database.database import get_db_context
 from app.database.models import TaskItem, Reminder, ScheduleItem
@@ -131,17 +131,40 @@ class CompleteTaskTool(BaseTool):
 
     def execute(self, task_id_or_title: str) -> ToolResult:
         query_val = task_id_or_title.strip()
+        if not query_val:
+            return ToolResult(
+                tool_name=self.name,
+                success=False,
+                execution_status=ExecutionStatus.FAILED,
+                message="Boss, please specify which task to complete.",
+                error="TASK_NOT_FOUND",
+            )
         with get_db_context() as db:
             task = None
             if query_val.isdigit():
                 task = db.query(TaskItem).filter(TaskItem.id == int(query_val)).first()
             if not task:
-                task = db.query(TaskItem).filter(TaskItem.title.ilike(f"%{query_val}%")).first()
+                all_tasks = db.query(TaskItem).order_by(TaskItem.id.desc()).all()
+                exact = [t for t in all_tasks if t.title.strip().lower() == query_val.lower()]
+                matches = exact or [t for t in all_tasks if query_val.lower() in t.title.lower()]
+                if len(matches) > 1:
+                    opts = [f"{t.id}: {t.title}" for t in matches[:6]]
+                    return ToolResult(
+                        tool_name=self.name,
+                        success=False,
+                        execution_status=ExecutionStatus.ACCEPTED,
+                        message=f"Boss, multiple tasks match '{query_val}'. Which one should I complete? {', '.join(opts)}",
+                        needs_clarification=True,
+                        clarification_type="task_choice",
+                        options=opts,
+                    )
+                task = matches[0] if matches else None
 
             if not task:
                 return ToolResult(
                     tool_name=self.name,
                     success=False,
+                    execution_status=ExecutionStatus.FAILED,
                     message=f"Boss, I couldn't find a task matching '{query_val}'.",
                     error="TASK_NOT_FOUND"
                 )
@@ -154,6 +177,7 @@ class CompleteTaskTool(BaseTool):
         return ToolResult(
             tool_name=self.name,
             success=True,
+            execution_status=ExecutionStatus.VERIFIED,
             message=f"Marked task '{task_data['title']}' as completed, boss.",
             data=task_data
         )
@@ -167,22 +191,45 @@ class DeleteTaskInput(BaseModel):
 class DeleteTaskTool(BaseTool):
     name = "delete_task"
     description = "Deletes a task by ID or title from your task list."
-    permission_level = PermissionLevel.SAFE
+    permission_level = PermissionLevel.CONFIRMATION_REQUIRED
     args_schema = DeleteTaskInput
 
     def execute(self, task_id_or_title: str) -> ToolResult:
         query_val = task_id_or_title.strip()
+        if not query_val:
+            return ToolResult(
+                tool_name=self.name,
+                success=False,
+                execution_status=ExecutionStatus.FAILED,
+                message="Boss, please specify which task to delete.",
+                error="TASK_NOT_FOUND",
+            )
         with get_db_context() as db:
             task = None
             if query_val.isdigit():
                 task = db.query(TaskItem).filter(TaskItem.id == int(query_val)).first()
             if not task:
-                task = db.query(TaskItem).filter(TaskItem.title.ilike(f"%{query_val}%")).first()
+                all_tasks = db.query(TaskItem).order_by(TaskItem.id.desc()).all()
+                exact = [t for t in all_tasks if t.title.strip().lower() == query_val.lower()]
+                matches = exact or [t for t in all_tasks if query_val.lower() in t.title.lower()]
+                if len(matches) > 1:
+                    opts = [f"{t.id}: {t.title}" for t in matches[:6]]
+                    return ToolResult(
+                        tool_name=self.name,
+                        success=False,
+                        execution_status=ExecutionStatus.ACCEPTED,
+                        message=f"Boss, multiple tasks match '{query_val}'. Which one should I delete? {', '.join(opts)}",
+                        needs_clarification=True,
+                        clarification_type="task_choice",
+                        options=opts,
+                    )
+                task = matches[0] if matches else None
 
             if not task:
                 return ToolResult(
                     tool_name=self.name,
                     success=False,
+                    execution_status=ExecutionStatus.FAILED,
                     message=f"Boss, I couldn't find a task matching '{query_val}' to delete.",
                     error="TASK_NOT_FOUND"
                 )
@@ -191,11 +238,21 @@ class DeleteTaskTool(BaseTool):
             task_id = task.id
             db.delete(task)
             db.flush()
+            still_there = db.query(TaskItem).filter(TaskItem.id == task_id).first()
+            if still_there is not None:
+                return ToolResult(
+                    tool_name=self.name,
+                    success=False,
+                    execution_status=ExecutionStatus.FAILED,
+                    message=f"Boss, failed to verify deletion of task '{task_title}'.",
+                    error="DELETE_VERIFICATION_FAILED",
+                )
 
         logger.info(f"Deleted task {task_id}: '{task_title}'")
         return ToolResult(
             tool_name=self.name,
             success=True,
+            execution_status=ExecutionStatus.VERIFIED,
             message=f"Deleted task '{task_title}', boss.",
             data={"id": task_id, "title": task_title, "status": "deleted"}
         )

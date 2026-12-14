@@ -104,8 +104,14 @@ def test_voice_stop_command_interruption(agent):
     assert resp.status in ["DONE", "READY"]
 
 def test_natural_language_delete_task(agent):
-    """Verify deleting a task via natural language routing."""
+    """Verify deleting a task via natural language requires confirmation showing exact target, then deletes on approval."""
     agent.process_input("Create a task to audit database backups.", session_id="test_del_task")
     del_resp = agent.process_input("Delete task audit database backups.", session_id="test_del_task")
-    assert del_resp.tool_called == "delete_task"
-    assert "deleted" in del_resp.text.lower()
+    assert del_resp.status == "WAITING_CONFIRMATION"
+    assert del_resp.needs_confirmation is True
+    assert del_resp.confirmation_id is not None
+    assert "audit database backups" in del_resp.text.lower()
+
+    confirm_resp = agent.process_input("yes", session_id="test_del_task")
+    assert confirm_resp.tool_called == "delete_task"
+    assert "deleted" in confirm_resp.text.lower()

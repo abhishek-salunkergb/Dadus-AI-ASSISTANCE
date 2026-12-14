@@ -4,7 +4,7 @@ import logging
 from typing import Optional, List
 from pydantic import BaseModel, Field
 
-from app.tools.base import BaseTool, ToolResult
+from app.tools.base import BaseTool, ToolResult, ExecutionStatus
 from app.security.permissions import PermissionLevel
 from app.database.database import get_db_context
 from app.database.models import ScheduleItem
@@ -72,8 +72,8 @@ class GetTodayScheduleTool(BaseTool):
 # Tool: create_schedule_item
 # ==========================================
 class CreateScheduleItemInput(BaseModel):
-    title: str = Field(description="Title of the event or activity, e.g. 'Gym', 'Team Sync'")
-    start_time: str = Field(description="Start time, e.g. '5 PM', 'tomorrow 10 AM'")
+    title: str = Field(default="", description="Title of the event or activity, e.g. 'Gym', 'Team Sync'")
+    start_time: str = Field(default="", description="Start time, e.g. '5 PM', 'tomorrow 10 AM'")
     end_time: Optional[str] = Field(default=None, description="Optional end time, e.g. '6 PM'")
 
 class CreateScheduleItemTool(BaseTool):
@@ -82,14 +82,39 @@ class CreateScheduleItemTool(BaseTool):
     permission_level = PermissionLevel.SAFE
     args_schema = CreateScheduleItemInput
 
-    def execute(self, title: str, start_time: str, end_time: Optional[str] = None) -> ToolResult:
+    def execute(self, title: str = "", start_time: str = "", end_time: Optional[str] = None) -> ToolResult:
+        clean_title = (title or "").strip()
+        clean_start = (start_time or "").strip()
+        if not clean_title:
+            return ToolResult(
+                tool_name=self.name,
+                success=True,
+                execution_status=ExecutionStatus.ACCEPTED,
+                message="Boss, what is the title of the calendar event?",
+                needs_clarification=True,
+                clarification_type="event_title",
+                options=[],
+                follow_up_tool=self.name,
+            )
+        if not clean_start:
+            return ToolResult(
+                tool_name=self.name,
+                success=True,
+                execution_status=ExecutionStatus.ACCEPTED,
+                message=f"Boss, what date and time should I schedule '{clean_title}' for?",
+                needs_clarification=True,
+                clarification_type="event_time",
+                options=[],
+                follow_up_tool=self.name,
+            )
+
         try:
-            start_dt = parse_natural_time(start_time)
+            start_dt = parse_natural_time(clean_start)
             end_dt = parse_natural_time(end_time) if end_time else (start_dt + timedelta(hours=1))
 
             with get_db_context() as db:
                 item = ScheduleItem(
-                    title=title.strip(),
+                    title=clean_title,
                     schedule_date=start_dt.date(),
                     start_time=start_dt,
                     end_time=end_dt,
@@ -98,18 +123,28 @@ class CreateScheduleItemTool(BaseTool):
                 db.add(item)
                 db.flush()
 
-            time_str = start_dt.strftime("%I:%M %p on %A, %B %d")
+            time_str = start_dt.strftime("%I:%M %p on %A, %B %d").lstrip("0")
             return ToolResult(
                 tool_name=self.name,
                 success=True,
-                message=f"Added '{title}' to your schedule for {time_str}, boss.",
-                data={"title": title, "start_time": start_dt.isoformat(), "end_time": end_dt.isoformat()}
+                execution_status=ExecutionStatus.VERIFIED,
+                message=f"Added '{clean_title}' to your schedule for {time_str}, boss.",
+                data={"title": clean_title, "start_time": start_dt.isoformat(), "end_time": end_dt.isoformat()}
+            )
+        except ValueError as val_ex:
+            return ToolResult(
+                tool_name=self.name,
+                success=False,
+                execution_status=ExecutionStatus.FAILED,
+                message=str(val_ex),
+                error="INVALID_TIME"
             )
         except Exception as ex:
             logger.error(f"Failed to create schedule item: {ex}")
             return ToolResult(
                 tool_name=self.name,
                 success=False,
+                execution_status=ExecutionStatus.FAILED,
                 message="Boss, I couldn't add that to your schedule.",
                 error=str(ex)
             )

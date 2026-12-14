@@ -206,10 +206,11 @@ def test_natural_language_email_and_files_routing():
     agent = DadusAgent()
     sid = "universal_email_session"
 
-    # 1. "Read my latest email"
+    # 1. "Read my latest email" (fails truthfully when Gmail is disconnected)
     with patch.object(GmailClient, "is_connected", return_value=False):
         res1 = agent.process_input("Read my latest email.", session_id=sid)
-        assert res1.status == "DONE"
+        assert res1.status == "ERROR"
+        assert res1.execution_status == "FAILED"
         assert res1.tool_called == "read_latest_email"
 
     # 2. "Find my downloaded PDF"

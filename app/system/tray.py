@@ -7,11 +7,12 @@ import sys
 import webbrowser
 import logging
 import threading
+from pathlib import Path
 from typing import Optional, Callable
 import win32gui
 import win32con
 
-from app.config.settings import settings
+from app.config.settings import settings, BUNDLE_DIR, EXE_DIR
 
 logger = logging.getLogger("DADUS.Tray")
 
@@ -86,7 +87,23 @@ class DadusSystemTray:
             None
         )
 
-        hicon = win32gui.LoadIcon(0, win32con.IDI_APPLICATION)
+        hicon = None
+        for ico_cand in (
+            BUNDLE_DIR / "app" / "ui" / "static" / "assets" / "dadus_ai.ico",
+            EXE_DIR / "dadus_ai.ico",
+        ):
+            if ico_cand.exists():
+                try:
+                    hicon = win32gui.LoadImage(
+                        0, str(ico_cand), win32con.IMAGE_ICON, 0, 0,
+                        win32con.LR_LOADFROMFILE | win32con.LR_DEFAULTSIZE,
+                    )
+                    if hicon:
+                        break
+                except Exception:
+                    pass
+        if not hicon:
+            hicon = win32gui.LoadIcon(0, win32con.IDI_APPLICATION)
         nid = (
             self.hwnd,
             0,

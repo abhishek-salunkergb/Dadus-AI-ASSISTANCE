@@ -15,7 +15,7 @@ from typing import Optional, List, Dict, Any, Tuple
 import requests
 from pydantic import BaseModel, Field
 
-from app.tools.base import BaseTool, ToolResult
+from app.tools.base import BaseTool, ToolResult, ExecutionStatus
 from app.security.permissions import PermissionLevel
 from app.tools.browser import launch_browser_url
 from app.config.settings import settings, BASE_DIR
@@ -44,6 +44,7 @@ class GmailClient:
 
     TOKEN_PATHS = [
         settings.DATA_DIR / "credentials" / "gmail_token.json",
+        settings.DATA_DIR / "credentials" / "credentials.json",
         BASE_DIR / "gmail_token.json",
         BASE_DIR / "credentials.json",
     ]
@@ -118,10 +119,10 @@ class GmailClient:
                 return access_token
 
             # Attempt refresh if expired and refresh_token is available
-            if refresh_token and client_id and client_secret:
-                refreshed = cls._refresh_token(token_path, refresh_token, client_id, client_secret)
-                if refreshed:
-                    return refreshed
+            if is_expired:
+                if refresh_token and client_id and client_secret:
+                    return cls._refresh_token(token_path, refresh_token, client_id, client_secret)
+                return None
 
             return access_token if access_token else None
         except Exception as ex:
@@ -146,11 +147,15 @@ class GmailClient:
                 payload = resp.json()
                 new_token = payload.get("access_token")
                 if new_token:
-                    # Update local file with new token
+                    # Update local file with new token and updated expiry timestamp
                     try:
                         with open(token_path, "r", encoding="utf-8") as f:
                             data = json.load(f)
                         data["access_token"] = new_token
+                        expires_in = payload.get("expires_in")
+                        if isinstance(expires_in, (int, float)) and expires_in > 0:
+                            from datetime import timedelta
+                            data["expiry"] = (datetime.now(timezone.utc) + timedelta(seconds=float(expires_in))).isoformat()
                         with open(token_path, "w", encoding="utf-8") as f:
                             json.dump(data, f, indent=2)
                     except Exception:
@@ -418,13 +423,34 @@ class OpenGmailTool(BaseTool):
     def execute(self, account: Optional[str] = None) -> ToolResult:
         logger.info("Opening Gmail in browser...")
         url = "https://mail.google.com"
-        launch_browser_url(url)
-
         connected = GmailClient.is_connected()
+        try:
+            opened = bool(launch_browser_url(url))
+        except Exception as ex:
+            return ToolResult(
+                tool_name=self.name,
+                success=False,
+                execution_status=ExecutionStatus.FAILED,
+                message=f"Boss, I couldn't open Gmail in your browser ({ex}).",
+                error=str(ex),
+                data={"url": url, "authenticated": connected}
+            )
+
+        if not opened:
+            return ToolResult(
+                tool_name=self.name,
+                success=False,
+                execution_status=ExecutionStatus.FAILED,
+                message="Boss, I attempted to open Gmail, but your browser did not launch cleanly.",
+                error="BROWSER_LAUNCH_FAILED",
+                data={"url": url, "authenticated": connected}
+            )
+
         auth_note = " (OAuth connected)" if connected else " (Awaiting OAuth sign-in)"
         return ToolResult(
             tool_name=self.name,
             success=True,
+            execution_status=ExecutionStatus.STARTED,
             message=f"Opening Gmail in your browser, Boss{auth_note}.",
             data={"url": url, "authenticated": connected}
         )
@@ -582,24 +608,135 @@ class OpenEmailThreadTool(BaseTool):
                 )
 
         url = f"https://mail.google.com/mail/u/0/#inbox/{thread_id}"
-        launch_browser_url(url)
+        try:
+            opened = bool(launch_browser_url(url))
+        except Exception as ex:
+            return ToolResult(
+                tool_name=self.name,
+                success=False,
+                execution_status=ExecutionStatus.FAILED,
+                message=f"Boss, I couldn't open that Gmail thread ({ex}).",
+                error=str(ex),
+                data={"thread_id": thread_id, "url": url}
+            )
+        if not opened:
+            return ToolResult(
+                tool_name=self.name,
+                success=False,
+                execution_status=ExecutionStatus.FAILED,
+                message="Boss, I attempted to open that Gmail thread, but the browser launch failed.",
+                error="BROWSER_LAUNCH_FAILED",
+                data={"thread_id": thread_id, "url": url}
+            )
         return ToolResult(
             tool_name=self.name,
             success=True,
-            message=f"Opening that conversation in Gmail, Boss.",
+            execution_status=ExecutionStatus.STARTED,
+            message="Opening that conversation in Gmail, Boss.",
             data={"thread_id": thread_id, "url": url}
         )
 
 
 # ==========================================
-# Tool 4: read_latest_email
+# Tool 4: read_latest_email & Tool 4b: search_emails
 # ==========================================
+def _decode_b64url(data: Optional[str]) -> str:
+    if not data:
+        return ""
+    import base64
+    padded = data + ("=" * ((4 - len(data) % 4) % 4))
+    return base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8", errors="replace")
+
+
+def _extract_message_body(payload: Optional[Dict[str, Any]], max_chars: int = 4000) -> str:
+    """Decode plain-text body (or stripped HTML fallback) from a Gmail full MIME payload."""
+    if not isinstance(payload, dict):
+        return ""
+    plain_parts: List[str] = []
+    html_parts: List[str] = []
+
+    def _walk(part: Dict[str, Any]) -> None:
+        mime = (part.get("mimeType") or "").lower()
+        body_data = (part.get("body") or {}).get("data")
+        if body_data and mime == "text/plain":
+            plain_parts.append(_decode_b64url(body_data))
+        elif body_data and mime == "text/html":
+            html_parts.append(_decode_b64url(body_data))
+        for sub in part.get("parts") or []:
+            if isinstance(sub, dict):
+                _walk(sub)
+
+    _walk(payload)
+    raw = "\n".join(plain_parts).strip()
+    if not raw and html_parts:
+        raw = re.sub(r"<[^>]+>", " ", "\n".join(html_parts))
+        raw = re.sub(r"\s+", " ", raw).strip()
+    return raw[:max_chars]
+
+
+def _extract_email_summary(msg_data: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize headers, snippet, and decoded body from a Gmail API message payload."""
+    payload = msg_data.get("payload") or {}
+    headers_dict = {
+        h.get("name", "").lower(): h.get("value", "")
+        for h in payload.get("headers", [])
+        if isinstance(h, dict)
+    }
+    mid = msg_data.get("id", "")
+    thread_id = msg_data.get("threadId", mid)
+    sender = headers_dict.get("from", "Unknown Sender")
+    recipient = headers_dict.get("to", "")
+    cc = headers_dict.get("cc", "")
+    subject = headers_dict.get("subject", "(No Subject)")
+    date_str = headers_dict.get("date", "")
+    snippet = msg_data.get("snippet", "")
+    body_text = _extract_message_body(payload) or snippet
+    return {
+        "message_id": mid,
+        "thread_id": thread_id,
+        "sender": sender,
+        "recipient": recipient,
+        "cc": cc,
+        "subject": subject,
+        "date": date_str,
+        "snippet": snippet,
+        "body_text": body_text,
+        "gmail_link": f"https://mail.google.com/mail/u/0/#inbox/{thread_id}" if thread_id else "https://mail.google.com",
+    }
+
+
+def _build_rfc2822_payload(
+    to: str,
+    subject: str,
+    body: str,
+    cc: Optional[str] = None,
+    bcc: Optional[str] = None,
+    thread_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build base64url RFC 2822 Gmail API message payload with optional CC/BCC/threadId."""
+    import base64
+    from email.mime.text import MIMEText
+
+    mime_msg = MIMEText(body or "")
+    mime_msg["to"] = to
+    mime_msg["subject"] = subject
+    if cc and cc.strip():
+        mime_msg["cc"] = cc.strip()
+    if bcc and bcc.strip():
+        mime_msg["bcc"] = bcc.strip()
+    raw_b64 = base64.urlsafe_b64encode(mime_msg.as_bytes()).decode("ascii")
+    msg_obj: Dict[str, Any] = {"raw": raw_b64}
+    if thread_id and thread_id.strip():
+        msg_obj["threadId"] = thread_id.strip()
+    return msg_obj
+
+
 class ReadLatestEmailInput(BaseModel):
     pass
 
 class ReadLatestEmailTool(BaseTool):
     name = "read_latest_email"
-    description = "Fetches and summarizes the most recent email from your connected Gmail inbox."
+    description = "Fetches sender, recipient, subject, date, and full body content of the most recent email from connected Gmail."
     permission_level = PermissionLevel.SAFE
     args_schema = ReadLatestEmailInput
 
@@ -608,7 +745,11 @@ class ReadLatestEmailTool(BaseTool):
             return ToolResult(
                 tool_name=self.name,
                 success=False,
-                message="Boss, Gmail is not connected. Please provide Google OAuth credentials to read your emails.",
+                execution_status=ExecutionStatus.FAILED,
+                message=(
+                    "Boss, Gmail is not connected. Add Google OAuth token/credentials at "
+                    "data/credentials/gmail_token.json (or GMAIL_ACCESS_TOKEN) on the DADUS host PC to read your emails."
+                ),
                 error="GMAIL_AUTH_REQUIRED",
                 data={"authenticated": False}
             )
@@ -624,57 +765,125 @@ class ReadLatestEmailTool(BaseTool):
                 timeout=10
             )
             if resp.status_code == 401:
-                return ToolResult(tool_name=self.name, success=False, message="Boss, your Gmail authorization has expired.", error="GMAIL_AUTH_EXPIRED")
+                return ToolResult(tool_name=self.name, success=False, execution_status=ExecutionStatus.FAILED, message="Boss, your Gmail authorization has expired. Please refresh data/credentials/gmail_token.json.", error="GMAIL_AUTH_EXPIRED")
             if resp.status_code != 200:
-                return ToolResult(tool_name=self.name, success=False, message=f"Gmail API error: {resp.status_code}", error=f"API_{resp.status_code}")
+                return ToolResult(tool_name=self.name, success=False, execution_status=ExecutionStatus.FAILED, message=f"Gmail API error: {resp.status_code}", error=f"API_{resp.status_code}")
 
             data = resp.json()
             messages = data.get("messages", [])
             if not messages:
-                return ToolResult(tool_name=self.name, success=True, message="Boss, your Gmail inbox is currently empty.", data={"count": 0})
+                return ToolResult(tool_name=self.name, success=True, execution_status=ExecutionStatus.VERIFIED, message="Boss, your Gmail inbox is currently empty.", data={"count": 0})
 
             mid = messages[0]["id"]
             m_resp = requests.get(
                 f"{GMAIL_API_BASE}/messages/{mid}",
                 headers=headers,
-                params={"format": "metadata", "metadataHeaders": ["From", "Subject", "Date"]},
+                params={"format": "full"},
                 timeout=10
             )
             if m_resp.status_code != 200:
-                return ToolResult(tool_name=self.name, success=False, message="Could not retrieve email details.", error="MESSAGE_FETCH_FAILED")
+                return ToolResult(tool_name=self.name, success=False, execution_status=ExecutionStatus.FAILED, message="Could not retrieve email details.", error="MESSAGE_FETCH_FAILED")
 
-            m_data = m_resp.json()
-            headers_dict = {h.get("name", "").lower(): h.get("value", "") for h in m_data.get("payload", {}).get("headers", [])}
-            sender = headers_dict.get("from", "Unknown Sender")
-            subject = headers_dict.get("subject", "(No Subject)")
-            date_str = headers_dict.get("date", "")
-            snippet = m_data.get("snippet", "")
-            thread_id = m_data.get("threadId", mid)
-            link = f"https://mail.google.com/mail/u/0/#inbox/{thread_id}"
-
+            summary = _extract_email_summary(m_resp.json())
             msg = (
-                f"Boss, your latest email is from {sender}:\n"
-                f"Subject: '{subject}'\n"
-                f"Date: {date_str}\n\n"
-                f"Summary: {snippet}"
+                f"Boss, your latest email is from {summary['sender']}:\n"
+                f"To: {summary['recipient'] or 'me'}\n"
+                f"Subject: '{summary['subject']}'\n"
+                f"Date: {summary['date']}\n\n"
+                f"{summary['body_text'][:1200]}"
             )
 
             return ToolResult(
                 tool_name=self.name,
                 success=True,
+                execution_status=ExecutionStatus.VERIFIED,
                 message=msg,
-                data={
-                    "sender": sender,
-                    "subject": subject,
-                    "date": date_str,
-                    "snippet": snippet,
-                    "thread_id": thread_id,
-                    "gmail_link": link
-                }
+                data={**summary, "latest_email": summary}
             )
         except Exception as ex:
             logger.error(f"Error reading latest email: {ex}")
-            return ToolResult(tool_name=self.name, success=False, message=f"Failed to read latest email: {str(ex)}", error=str(ex))
+            return ToolResult(tool_name=self.name, success=False, execution_status=ExecutionStatus.FAILED, message=f"Failed to read latest email: {str(ex)}", error=str(ex))
+
+
+class SearchEmailsInput(BaseModel):
+    query: str = Field(description="Gmail search query, sender, subject keyword, or topic (e.g. 'HR', 'from:alice', 'invoice')")
+    max_results: Optional[int] = Field(default=5, description="Maximum number of emails to retrieve (1-10)")
+
+
+class SearchEmailsTool(BaseTool):
+    name = "search_emails"
+    description = "Searches connected Gmail for emails matching a sender, topic, or keyword (e.g. HR emails) and reads their full content."
+    permission_level = PermissionLevel.SAFE
+    args_schema = SearchEmailsInput
+
+    def execute(self, query: str, max_results: Optional[int] = 5) -> ToolResult:
+        clean_q = (query or "").strip()
+        if not clean_q:
+            return ToolResult(tool_name=self.name, success=False, execution_status=ExecutionStatus.FAILED, message="Boss, tell me who or what to search for in Gmail.", error="EMPTY_QUERY")
+        if not GmailClient.is_connected():
+            return ToolResult(
+                tool_name=self.name,
+                success=False,
+                execution_status=ExecutionStatus.FAILED,
+                message=(
+                    "Boss, Gmail OAuth is not configured yet. Add credentials at "
+                    "data/credentials/gmail_token.json (with gmail.readonly, gmail.compose, gmail.send scopes) "
+                    "on the DADUS host PC to search and read real emails."
+                ),
+                error="GMAIL_AUTH_REQUIRED",
+                data={"authenticated": False, "results": []}
+            )
+
+        token = GmailClient.get_token()
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+        limit = max(1, min(10, int(max_results or 5)))
+
+        try:
+            resp = requests.get(
+                f"{GMAIL_API_BASE}/messages",
+                headers=headers,
+                params={"q": clean_q, "maxResults": limit},
+                timeout=12
+            )
+            if resp.status_code == 401:
+                return ToolResult(tool_name=self.name, success=False, execution_status=ExecutionStatus.FAILED, message="Boss, Gmail OAuth authorization expired. Re-authorize Gmail on the PC host.", error="GMAIL_AUTH_EXPIRED")
+            if resp.status_code != 200:
+                return ToolResult(tool_name=self.name, success=False, execution_status=ExecutionStatus.FAILED, message=f"Gmail search failed (HTTP {resp.status_code}).", error=f"API_{resp.status_code}")
+
+            msg_refs = resp.json().get("messages", [])
+            if not msg_refs:
+                return ToolResult(tool_name=self.name, success=True, execution_status=ExecutionStatus.VERIFIED, message=f"Boss, I searched Gmail for '{clean_q}' and found no matching emails.", data={"results": [], "count": 0})
+
+            results: List[Dict[str, Any]] = []
+            for m in msg_refs[:limit]:
+                mid = m.get("id")
+                if not mid:
+                    continue
+                m_resp = requests.get(f"{GMAIL_API_BASE}/messages/{mid}", headers=headers, params={"format": "full"}, timeout=10)
+                if m_resp.status_code == 200:
+                    results.append(_extract_email_summary(m_resp.json()))
+
+            if not results:
+                return ToolResult(tool_name=self.name, success=False, execution_status=ExecutionStatus.FAILED, message="Boss, Gmail returned message IDs but failed to load message details.", error="MESSAGE_FETCH_FAILED")
+
+            top = results[0]
+            msg = (
+                f"Boss, found {len(results)} email(s) matching '{clean_q}'. Latest match:\n"
+                f"From: {top['sender']}\n"
+                f"Subject: '{top['subject']}'\n"
+                f"Date: {top['date']}\n\n"
+                f"{top['body_text'][:1200]}"
+            )
+            return ToolResult(
+                tool_name=self.name,
+                success=True,
+                execution_status=ExecutionStatus.VERIFIED,
+                message=msg,
+                data={"results": results, "count": len(results), "latest_email": top}
+            )
+        except Exception as ex:
+            logger.error(f"Error searching emails: {ex}")
+            return ToolResult(tool_name=self.name, success=False, execution_status=ExecutionStatus.FAILED, message=f"Failed to search Gmail: {ex}", error=str(ex))
 
 
 # ==========================================
@@ -684,6 +893,9 @@ class DraftEmailInput(BaseModel):
     to: str = Field(description="Recipient email address")
     subject: str = Field(description="Subject line of the email")
     body: str = Field(description="Body text content of the email")
+    cc: Optional[str] = Field(default=None, description="Optional CC email address(es)")
+    bcc: Optional[str] = Field(default=None, description="Optional BCC email address(es)")
+    thread_id: Optional[str] = Field(default=None, description="Optional Gmail thread ID if replying in an existing thread")
 
 class DraftEmailTool(BaseTool):
     name = "draft_email"
@@ -691,37 +903,57 @@ class DraftEmailTool(BaseTool):
     permission_level = PermissionLevel.SAFE
     args_schema = DraftEmailInput
 
-    def execute(self, to: str, subject: str, body: str) -> ToolResult:
+    def execute(
+        self,
+        to: str,
+        subject: str,
+        body: str,
+        cc: Optional[str] = None,
+        bcc: Optional[str] = None,
+        thread_id: Optional[str] = None,
+    ) -> ToolResult:
         if not GmailClient.is_connected():
             # Fallback to mailto draft in client
-            import urllib.parse
             encoded_subj = urllib.parse.quote(subject)
             encoded_body = urllib.parse.quote(body)
             mailto_url = f"mailto:{to}?subject={encoded_subj}&body={encoded_body}"
-            launch_browser_url(mailto_url)
+            try:
+                opened = bool(launch_browser_url(mailto_url))
+            except Exception as ex:
+                return ToolResult(
+                    tool_name=self.name,
+                    success=False,
+                    execution_status=ExecutionStatus.FAILED,
+                    message=f"Boss, Gmail API is not connected and your default email client failed to open ({ex}).",
+                    error=str(ex),
+                    data={"to": to, "cc": cc, "bcc": bcc, "subject": subject, "body": body, "client": "os_default"}
+                )
+            if not opened:
+                return ToolResult(
+                    tool_name=self.name,
+                    success=False,
+                    execution_status=ExecutionStatus.FAILED,
+                    message="Boss, Gmail API is not connected and opening the default email client failed.",
+                    error="MAILTO_LAUNCH_FAILED",
+                    data={"to": to, "cc": cc, "bcc": bcc, "subject": subject, "body": body, "client": "os_default"}
+                )
             return ToolResult(
                 tool_name=self.name,
                 success=True,
+                execution_status=ExecutionStatus.STARTED,
                 message=f"Boss, Gmail API is not connected. I opened a new draft to {to} in your default email client.",
-                data={"to": to, "subject": subject, "client": "os_default"}
+                data={"to": to, "cc": cc, "bcc": bcc, "subject": subject, "body": body, "client": "os_default"}
             )
 
         token = GmailClient.get_token()
         headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-
-        # Construct RFC 2822 message
-        import base64
-        from email.mime.text import MIMEText
-        mime_msg = MIMEText(body)
-        mime_msg["to"] = to
-        mime_msg["subject"] = subject
-        raw_b64 = base64.urlsafe_b64encode(mime_msg.as_bytes()).decode()
+        msg_payload = _build_rfc2822_payload(to=to, subject=subject, body=body, cc=cc, bcc=bcc, thread_id=thread_id)
 
         try:
             resp = requests.post(
                 f"{GMAIL_API_BASE}/drafts",
                 headers=headers,
-                json={"message": {"raw": raw_b64}},
+                json={"message": msg_payload},
                 timeout=10
             )
             if resp.status_code in [200, 201]:
@@ -730,13 +962,19 @@ class DraftEmailTool(BaseTool):
                 return ToolResult(
                     tool_name=self.name,
                     success=True,
-                    message=f"Boss, I've created an email draft to {to} with subject '{subject}'. It is ready in your Gmail drafts folder.",
-                    data={"draft_id": draft_id, "to": to, "subject": subject}
+                    execution_status=ExecutionStatus.VERIFIED,
+                    message=(
+                        f"Boss, I saved your Gmail draft:\n"
+                        f"To: {to}\n"
+                        + (f"CC: {cc}\n" if cc else "")
+                        + f"Subject: {subject}\n\n{body}"
+                    ),
+                    data={"draft_id": draft_id, "to": to, "cc": cc, "bcc": bcc, "subject": subject, "body": body, "thread_id": thread_id}
                 )
             else:
-                return ToolResult(tool_name=self.name, success=False, message=f"Could not create draft (HTTP {resp.status_code})", error=resp.text)
+                return ToolResult(tool_name=self.name, success=False, execution_status=ExecutionStatus.FAILED, message=f"Could not create draft (HTTP {resp.status_code})", error=resp.text)
         except Exception as ex:
-            return ToolResult(tool_name=self.name, success=False, message=f"Failed to create email draft: {str(ex)}", error=str(ex))
+            return ToolResult(tool_name=self.name, success=False, execution_status=ExecutionStatus.FAILED, message=f"Failed to create email draft: {str(ex)}", error=str(ex))
 
 
 # ==========================================
@@ -746,48 +984,58 @@ class SendEmailInput(BaseModel):
     to: str = Field(description="Recipient email address")
     subject: str = Field(description="Subject line of the email")
     body: str = Field(description="Body text content of the email")
+    cc: Optional[str] = Field(default=None, description="Optional CC email address(es)")
+    bcc: Optional[str] = Field(default=None, description="Optional BCC email address(es)")
+    thread_id: Optional[str] = Field(default=None, description="Optional Gmail thread ID if replying in an existing thread")
 
 class SendEmailTool(BaseTool):
     name = "send_email"
-    description = "Sends an email to a recipient via official Gmail API. Strictly requires confirmation."
+    description = "Sends an email to a recipient via official Gmail API. Strictly requires explicit user confirmation before sending."
     permission_level = PermissionLevel.CONFIRMATION_REQUIRED
     args_schema = SendEmailInput
 
-    def execute(self, to: str, subject: str, body: str) -> ToolResult:
+    def execute(
+        self,
+        to: str,
+        subject: str,
+        body: str,
+        cc: Optional[str] = None,
+        bcc: Optional[str] = None,
+        thread_id: Optional[str] = None,
+    ) -> ToolResult:
         if not GmailClient.is_connected():
             return ToolResult(
                 tool_name=self.name,
                 success=False,
-                message="Boss, Gmail is not connected. Sending email requires an authenticated Gmail OAuth connection.",
+                execution_status=ExecutionStatus.FAILED,
+                message="Boss, Gmail is not connected. Sending email requires an authenticated Gmail OAuth connection in data/credentials/gmail_token.json.",
                 error="GMAIL_AUTH_REQUIRED"
             )
 
         token = GmailClient.get_token()
         headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-
-        import base64
-        from email.mime.text import MIMEText
-        mime_msg = MIMEText(body)
-        mime_msg["to"] = to
-        mime_msg["subject"] = subject
-        raw_b64 = base64.urlsafe_b64encode(mime_msg.as_bytes()).decode()
+        msg_payload = _build_rfc2822_payload(to=to, subject=subject, body=body, cc=cc, bcc=bcc, thread_id=thread_id)
 
         try:
             resp = requests.post(
                 f"{GMAIL_API_BASE}/messages/send",
                 headers=headers,
-                json={"raw": raw_b64},
+                json=msg_payload,
                 timeout=12
             )
             if resp.status_code in [200, 201]:
                 sent_data = resp.json()
+                sent_id = sent_data.get("id")
+                if not sent_id:
+                    return ToolResult(tool_name=self.name, success=False, execution_status=ExecutionStatus.UNKNOWN, message="Gmail accepted the request but did not return a message ID.", error="MISSING_SENT_ID")
                 return ToolResult(
                     tool_name=self.name,
                     success=True,
-                    message=f"Email sent successfully to {to}, Boss.",
-                    data={"sent_id": sent_data.get("id"), "to": to, "subject": subject}
+                    execution_status=ExecutionStatus.VERIFIED,
+                    message=f"Email sent and confirmed by Gmail (ID: {sent_id}) to {to}, Boss.",
+                    data={"sent_id": sent_id, "to": to, "cc": cc, "bcc": bcc, "subject": subject}
                 )
             else:
-                return ToolResult(tool_name=self.name, success=False, message=f"Failed to send email: HTTP {resp.status_code}", error=resp.text)
+                return ToolResult(tool_name=self.name, success=False, execution_status=ExecutionStatus.FAILED, message=f"Failed to send email: HTTP {resp.status_code}", error=resp.text)
         except Exception as ex:
-            return ToolResult(tool_name=self.name, success=False, message=f"Error sending email: {str(ex)}", error=str(ex))
+            return ToolResult(tool_name=self.name, success=False, execution_status=ExecutionStatus.FAILED, message=f"Error sending email: {str(ex)}", error=str(ex))

@@ -12,6 +12,11 @@ from app.database.database import get_db_context
 from app.database.models import Alarm
 from app.voice.tts import get_tts_provider
 from app.system import notifications
+from app.productivity.outbox import (
+    utc_now_naive,
+    enqueue_notification,
+    dispatch_pending_outbox,
+)
 
 logger = logging.getLogger("DADUS.AlarmDaemon")
 
@@ -23,6 +28,7 @@ class AlarmDaemon:
         self.check_interval = check_interval_seconds
         self._running = False
         self._wake_event = threading.Event()
+        self._check_lock = threading.RLock()
         self._thread: Optional[threading.Thread] = None
         self._listeners: List[Callable[[dict], None]] = []
 
@@ -75,7 +81,59 @@ class AlarmDaemon:
 
     def _check_missed_alarms(self) -> None:
         """Identifies alarms that matured while the system was offline, sleeping, or restarting."""
+        with self._check_lock:
+            self._check_missed_alarms_locked()
+
+    def _next_recurring_target(self, base_time: datetime, recurrence: str) -> Optional[datetime]:
+        if recurrence == "daily":
+            return base_time + timedelta(days=1)
+        if recurrence == "weekdays":
+            next_day = base_time + timedelta(days=1)
+            while next_day.weekday() >= 5:  # 5=Sat, 6=Sun
+                next_day += timedelta(days=1)
+            return next_day
+        if recurrence == "weekends":
+            next_day = base_time + timedelta(days=1)
+            while next_day.weekday() < 5:
+                next_day += timedelta(days=1)
+            return next_day
+        return None
+
+    def _schedule_recurring_alarm_if_missing(self, db, label: str, next_target: Optional[datetime], recurrence: str, sound: str) -> None:
+        """Schedule the next recurring alarm instance if one doesn't already exist for that target minute."""
+        if not next_target:
+            return
+        min_start = next_target.replace(second=0, microsecond=0)
+        min_end = min_start + timedelta(minutes=1)
+        existing = db.query(Alarm).filter(
+            Alarm.status == "scheduled",
+            Alarm.label == label,
+            Alarm.target_time >= min_start,
+            Alarm.target_time < min_end,
+        ).first()
+        if existing:
+            return
+        db.add(Alarm(
+            label=label,
+            target_time=next_target,
+            status="scheduled",
+            recurrence=recurrence,
+            sound=sound,
+            created_at=utc_now_naive(),
+        ))
+
+    def _dispatch_outbox(self, play_sound: bool = True) -> Optional[float]:
+        return dispatch_pending_outbox(
+            source_type="alarm",
+            toast_fn=notifications.show_desktop_notification,
+            toast_error_fn=notifications.get_last_notification_error,
+            tts_factory=get_tts_provider,
+            sound_fn=self._play_alarm_sound if play_sound else None,
+        )
+
+    def _check_missed_alarms_locked(self) -> None:
         now = datetime.now()
+        utc_stamp = utc_now_naive()
         with get_db_context() as db:
             # Alarms older than 2 minutes in the past that are still 'scheduled'
             missed = db.query(Alarm).filter(
@@ -84,41 +142,53 @@ class AlarmDaemon:
             ).all()
 
             for a in missed:
-                diff_mins = int((now - a.target_time).total_seconds() // 60)
-                time_str = a.target_time.strftime("%I:%M %p").lstrip("0")
-                logger.warning(f"Missed alarm detected: #{a.id} '{a.label}' scheduled for {time_str} ({diff_mins}m ago)")
+                orig_target = a.target_time
+                diff_mins = int((now - orig_target).total_seconds() // 60)
+                time_str = orig_target.strftime("%I:%M %p").lstrip("0")
+                label = a.label or "Alarm"
+                logger.warning(f"Missed alarm detected: #{a.id} '{label}' scheduled for {time_str} ({diff_mins}m ago)")
 
-                # Notify user of missed alarm
-                notice = f"Boss, you had a missed alarm: '{a.label}', scheduled {diff_mins} minutes ago at {time_str}."
-                try:
-                    get_tts_provider().speak(notice, async_mode=True)
-                except Exception:
-                    pass
-                notifications.show_desktop_notification(
-                    title="Missed Alarm",
-                    message=f"{a.label} ({time_str}, {diff_mins}m ago)"
+                notice = f"Boss, you had a missed alarm: '{label}', scheduled {diff_mins} minutes ago at {time_str}."
+                enqueue_notification(
+                    db,
+                    source_type="alarm",
+                    source_id=a.id,
+                    dedup_key=f"alarm:missed:{a.id}:{orig_target.isoformat()}",
+                    title=label,
+                    spoken_text=notice,
+                    toast_title="Missed Alarm",
+                    toast_message=f"{label} ({time_str}, {diff_mins}m ago)",
+                    scheduled_for=orig_target,
+                    play_sound=False,
                 )
 
-                if a.recurrence == "daily":
-                    a.target_time += timedelta(days=1)
-                elif a.recurrence == "weekdays":
-                    # Advance to next weekday
-                    next_day = a.target_time + timedelta(days=1)
-                    while next_day.weekday() >= 5:  # 5=Sat, 6=Sun
-                        next_day += timedelta(days=1)
-                    a.target_time = next_day
-                elif a.recurrence == "weekends":
-                    next_day = a.target_time + timedelta(days=1)
-                    while next_day.weekday() < 5:
-                        next_day += timedelta(days=1)
-                    a.target_time = next_day
+                next_target = self._next_recurring_target(orig_target, a.recurrence or "none")
+                if next_target is not None:
+                    while next_target <= now:
+                        advanced = self._next_recurring_target(next_target, a.recurrence or "none")
+                        if not advanced:
+                            break
+                        next_target = advanced
+                    a.target_time = next_target
+                    a.triggered_at = utc_stamp
                 else:
                     a.status = "missed"
+                    a.triggered_at = utc_stamp
             db.flush()
+
+        self._dispatch_outbox(play_sound=False)
 
     def _check_due_alarms(self) -> Optional[float]:
         """Finds and executes alarms that are due right now."""
+        with self._check_lock:
+            return self._check_due_alarms_locked()
+
+    def _check_due_alarms_locked(self) -> Optional[float]:
         now = datetime.now()
+        utc_stamp = utc_now_naive()
+        fired_payloads = []
+        next_diff: Optional[float] = None
+
         with get_db_context() as db:
             due_alarms = db.query(Alarm).filter(
                 Alarm.status == "scheduled",
@@ -126,60 +196,33 @@ class AlarmDaemon:
             ).all()
 
             for a in due_alarms:
-                # 1. Update status to prevent repeated execution
+                orig_target = a.target_time
                 a.status = "triggered"
-                a.triggered_at = datetime.utcnow()
-                alarm_data = a.to_dict()
+                a.triggered_at = utc_stamp
+                fired_payloads.append(a.to_dict())
 
-                time_str = a.target_time.strftime("%I:%M %p").lstrip("0")
+                time_str = orig_target.strftime("%I:%M %p").lstrip("0")
                 label = a.label or "Alarm"
                 logger.info(f"Triggering alarm #{a.id}: '{label}' at {time_str}")
 
-                # 2. Fire audible sound tone and desktop notification
-                self._play_alarm_sound()
-                notifications.show_desktop_notification(
-                    title=f"DADUS Alarm: {label}",
-                    message=f"It is {time_str}. Time for: {label}."
+                spoken_alert = f"Boss, your {time_str} alarm for {label} is ringing!"
+                enqueue_notification(
+                    db,
+                    source_type="alarm",
+                    source_id=a.id,
+                    dedup_key=f"alarm:due:{a.id}:{orig_target.isoformat()}",
+                    title=label,
+                    spoken_text=spoken_alert,
+                    toast_title=f"DADUS Alarm: {label}",
+                    toast_message=f"It is {time_str}. Time for: {label}.",
+                    scheduled_for=orig_target,
+                    play_sound=True,
                 )
 
-                # 3. Spoken voice announcement
-                spoken_alert = f"Boss, your {time_str} alarm for {label} is ringing!"
-                try:
-                    get_tts_provider().speak(spoken_alert, async_mode=True)
-                except Exception as ex:
-                    logger.debug(f"Alarm voice speak error: {ex}")
-
-                # 4. Handle recurrence by scheduling next occurrence
-                if a.recurrence == "daily":
-                    next_alarm = Alarm(
-                        label=a.label,
-                        target_time=a.target_time + timedelta(days=1),
-                        status="scheduled",
-                        recurrence="daily",
-                        sound=a.sound,
-                        created_at=datetime.utcnow()
-                    )
-                    db.add(next_alarm)
-                elif a.recurrence == "weekdays":
-                    next_day = a.target_time + timedelta(days=1)
-                    while next_day.weekday() >= 5:
-                        next_day += timedelta(days=1)
-                    next_alarm = Alarm(
-                        label=a.label,
-                        target_time=next_day,
-                        status="scheduled",
-                        recurrence="weekdays",
-                        sound=a.sound,
-                        created_at=datetime.utcnow()
-                    )
-                    db.add(next_alarm)
-
-                # 5. Notify registered event listeners
-                for listener in self._listeners:
-                    try:
-                        listener(alarm_data)
-                    except Exception:
-                        pass
+                next_target = self._next_recurring_target(orig_target, a.recurrence or "none")
+                self._schedule_recurring_alarm_if_missing(
+                    db, label=label, next_target=next_target, recurrence=a.recurrence or "none", sound=a.sound or "default"
+                )
 
             db.flush()
 
@@ -190,9 +233,19 @@ class AlarmDaemon:
             ).order_by(Alarm.target_time.asc()).first()
 
             if next_alarm:
-                diff = (next_alarm.target_time - datetime.now()).total_seconds()
-                return max(0.0, diff)
-            return None
+                next_diff = max(0.0, (next_alarm.target_time - datetime.now()).total_seconds())
+
+        for alarm_data in fired_payloads:
+            for listener in self._listeners:
+                try:
+                    listener(alarm_data)
+                except Exception:
+                    pass
+
+        retry_diff = self._dispatch_outbox(play_sound=True)
+        if retry_diff is not None:
+            return retry_diff if next_diff is None else min(next_diff, retry_diff)
+        return next_diff
 
     def _play_alarm_sound(self) -> None:
         """Plays an audible alarm sound via Windows system sound or chime."""

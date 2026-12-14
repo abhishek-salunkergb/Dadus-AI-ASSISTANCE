@@ -1,5 +1,6 @@
-"""Android/Linux platform adapter stub for DADUS.
-Maintains clean separation of platform contracts without Windows-specific dependencies.
+"""Android platform adapter for DADUS.
+Routes Android actions through a real ADB bridge when a device is connected;
+never fabricates success on ordinary Linux/Docker hosts or disconnected devices.
 """
 import os
 import platform
@@ -12,82 +13,121 @@ from app.platform.base import BasePlatformAdapter, DeviceInfo
 logger = logging.getLogger("DADUS.Platform.Android")
 
 
+def is_android_os() -> bool:
+    """Detect whether Python is genuinely running inside an Android OS environment."""
+    return bool(
+        os.environ.get("ANDROID_ROOT")
+        or os.environ.get("ANDROID_DATA")
+        or Path("/system/build.prop").exists()
+    )
+
+
 class AndroidPlatformAdapter(BasePlatformAdapter):
-    """Platform adapter for Android or mobile Linux environments."""
+    """Platform adapter for Android or ADB-bridged mobile environments."""
+
+    def __init__(self):
+        self.last_error: Optional[str] = None
+
+    def _get_connected_adb(self):
+        from app.platform.adb_bridge import adb_bridge
+        if not adb_bridge.is_available:
+            self.last_error = "UNSUPPORTED: ADB toolchain is not installed."
+            return None, []
+        devices = adb_bridge.detect_connected_devices()
+        if not devices:
+            self.last_error = "DEVICE_UNAVAILABLE: No connected Android device detected over ADB."
+            return adb_bridge, []
+        self.last_error = None
+        return adb_bridge, devices
 
     def get_device_info(self) -> DeviceInfo:
-        # Real memory detection via psutil / OS proc
         try:
             import psutil
             mem_gb = round(psutil.virtual_memory().total / (1024 ** 3), 2)
         except Exception:
-            mem_gb = 4.0
+            mem_gb = 0.0
 
-        # Real battery detection via OS sensors
-        has_battery = True
+        has_battery = False
         battery_pct = None
         is_charging = None
         try:
             import psutil
             b = psutil.sensors_battery()
             if b:
+                has_battery = True
                 battery_pct = int(b.percent)
                 is_charging = bool(b.power_plugged)
         except Exception:
             pass
 
+        android_native = is_android_os()
         return DeviceInfo(
-            os_name="Android",
+            os_name="Android" if android_native else platform.system(),
             os_version=platform.version(),
             platform_release=platform.release(),
             architecture=platform.machine(),
-            device_type="Mobile / Tablet",
+            device_type="Mobile / Tablet" if android_native else "Linux / Container Host",
             hostname=platform.node(),
             cpu_count=os.cpu_count() or 1,
             memory_total_gb=mem_gb,
-            has_camera=True,
-            camera_name="Android Camera HAL",
-            has_microphone=True,
-            microphone_count=1,
+            has_camera=False,
+            camera_name=None,
+            has_microphone=False,
+            microphone_count=0,
             has_battery=has_battery,
             battery_percent=battery_pct,
             is_charging=is_charging,
-            has_bluetooth=True,
-            bluetooth_device_name="Android Bluetooth Adapter",
-            connected_accounts={"google": True},
-            supported_capabilities=[
-                "camera_access",
-                "photos_gallery",
-                "contacts_access",
-                "phone_calling",
-                "app_control"
-            ]
+            has_bluetooth=False,
+            bluetooth_device_name=None,
+            connected_accounts={},
+            supported_capabilities=["app_control"] if android_native else []
         )
 
     def discover_capability_applications(self) -> Dict[str, List[Dict[str, Any]]]:
+        _, devices = self._get_connected_adb()
+        is_avail = len(devices) > 0
         return {
-            "camera": [{"app_name": "Camera", "integration_type": "android_intent", "identifier": "android.media.action.IMAGE_CAPTURE", "is_available": True, "priority": 100}],
-            "calling": [{"app_name": "Dialer", "integration_type": "android_intent", "identifier": "android.intent.action.DIAL", "is_available": True, "priority": 100}],
-            "gallery": [{"app_name": "Photos", "integration_type": "android_intent", "identifier": "android.intent.action.VIEW", "is_available": True, "priority": 100}],
-            "email": [{"app_name": "Gmail", "integration_type": "native_api", "identifier": "https://gmail.googleapis.com", "is_available": True, "priority": 100}]
+            "camera": [{"app_name": "Camera", "integration_type": "adb_intent", "identifier": "android.media.action.IMAGE_CAPTURE", "is_available": is_avail, "priority": 100}],
+            "calling": [{"app_name": "Dialer", "integration_type": "adb_intent", "identifier": "android.intent.action.DIAL", "is_available": is_avail, "priority": 100}],
+            "gallery": [{"app_name": "Photos", "integration_type": "adb_intent", "identifier": "android.intent.action.VIEW", "is_available": is_avail, "priority": 100}],
         }
 
     def launch_camera(self, mode: str = "photo") -> bool:
-        logger.info(f"Android Intent dispatched: android.media.action.IMAGE_CAPTURE (mode={mode})")
-        return True
+        adb, devices = self._get_connected_adb()
+        if not adb or not devices:
+            logger.warning(f"launch_camera unavailable: {self.last_error}")
+            return False
+        ok = adb.launch_camera(mode=mode, serial=devices[0]["serial"])
+        if not ok:
+            self.last_error = "ADB camera launch command failed."
+        return ok
 
     def launch_gallery(self, target_image: Optional[Path] = None) -> bool:
-        logger.info("Android Intent dispatched: android.intent.action.VIEW (content://media/external/images)")
+        adb, devices = self._get_connected_adb()
+        if not adb or not devices:
+            logger.warning(f"launch_gallery unavailable: {self.last_error}")
+            return False
+        out = adb._run_cmd(["-s", devices[0]["serial"], "shell", "am", "start", "-a", "android.intent.action.VIEW", "-t", "image/*"])
+        if out is None:
+            self.last_error = "ADB gallery launch command failed."
+            return False
         return True
 
     def get_recent_photos(self, limit: int = 5) -> List[Path]:
         return []
 
     def dial_phone(self, phone_number: str) -> bool:
-        logger.info(f"Android Intent dispatched: android.intent.action.DIAL (tel:{phone_number})")
-        return True
+        adb, devices = self._get_connected_adb()
+        if not adb or not devices:
+            logger.warning(f"dial_phone unavailable: {self.last_error}")
+            return False
+        ok = adb.dial_phone(phone_number, serial=devices[0]["serial"])
+        if not ok:
+            self.last_error = "ADB dialer launch command failed."
+        return ok
 
     def lock_workstation(self) -> bool:
-        logger.warning("Device lock on Android requires DevicePolicyManager administrative privileges.")
+        self.last_error = "UNSUPPORTED: Device lock on Android requires DevicePolicyManager administrative privileges."
+        logger.warning(self.last_error)
         return False
 

@@ -5,11 +5,11 @@ import shutil
 import subprocess
 import logging
 from pathlib import Path
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Tuple
 from pydantic import BaseModel, Field
 import psutil
 
-from app.tools.base import BaseTool, ToolResult
+from app.tools.base import BaseTool, ToolResult, ExecutionStatus
 from app.security.permissions import PermissionLevel, permission_manager
 
 logger = logging.getLogger("DADUS.Apps")
@@ -362,6 +362,96 @@ def focus_existing_app(app_name: str, executable_or_path: Optional[str] = None) 
 
     return False
 
+def _has_visible_window_for_pids(target_pids: set) -> bool:
+    """Return True if any process in `target_pids` owns a visible top-level Win32 window."""
+    if sys.platform != "win32" or not target_pids:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        found = [False]
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _enum_cb(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            pid_val = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+            if pid_val.value in target_pids:
+                found[0] = True
+                return False
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
+        return found[0]
+    except Exception:
+        return False
+
+
+def _verify_app_launch(app_name: str, target: str, pid: Optional[int] = None, timeout: float = 0.8) -> Tuple[ExecutionStatus, Dict[str, Any]]:
+    """Verify launch stages honestly: process_running vs real Win32 visible window detection."""
+    import time
+    stem = (Path(target).stem if target and not target.startswith(("http://", "https://", "shell:", "ms-")) else app_name).lower().replace(".exe", "").strip()
+    deadline = time.monotonic() + timeout
+    saw_process = False
+    found_pid: Optional[int] = None
+
+    while time.monotonic() < deadline:
+        matching_pids = set()
+        # 1. Check explicit PID if spawned via Popen
+        if isinstance(pid, int):
+            try:
+                proc = psutil.Process(pid)
+                if proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE:
+                    saw_process = True
+                    found_pid = pid
+                    matching_pids.add(pid)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+
+        # 2. Check running processes by executable stem
+        if stem and len(stem) >= 3:
+            for proc in psutil.process_iter(["pid", "name"]):
+                try:
+                    pname = (proc.info.get("name") or "").lower().replace(".exe", "")
+                    if pname == stem:
+                        saw_process = True
+                        if found_pid is None:
+                            found_pid = proc.info["pid"]
+                        matching_pids.add(proc.info["pid"])
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    continue
+
+        if matching_pids and _has_visible_window_for_pids(matching_pids):
+            return ExecutionStatus.VERIFIED, {
+                "pid": found_pid,
+                "process_running": True,
+                "window_detected": True,
+                "window_visible": True,
+                "stage": "window_visible",
+            }
+
+        time.sleep(0.1)
+
+    if saw_process:
+        return ExecutionStatus.STARTED, {
+            "pid": found_pid,
+            "process_running": True,
+            "window_detected": False,
+            "window_visible": False,
+            "stage": "process_running",
+        }
+    return ExecutionStatus.STARTED, {
+        "pid": pid,
+        "process_running": False,
+        "window_detected": False,
+        "window_visible": False,
+        "stage": "launch_requested",
+    }
+
+
 # ==========================================
 # Tool: open_app
 # ==========================================
@@ -384,6 +474,15 @@ class OpenAppTool(BaseTool):
             )
 
         clean_name = app_name.strip().lower()
+        if not clean_name:
+            return ToolResult(
+                tool_name=self.name,
+                success=False,
+                execution_status=ExecutionStatus.ACCEPTED,
+                message="Boss, which application would you like me to open?",
+                needs_clarification=True,
+                clarification_type="app_choice",
+            )
         logger.info(f"Executing open_app for '{app_name}'")
 
         # 1. First priority: Check for installed native desktop application (cached registry, start menu, PATH)
@@ -399,21 +498,25 @@ class OpenAppTool(BaseTool):
 
             # If application window is already running, switch to it instead of spawning duplicate processes
             if focus_existing_app(app_info.name, target):
-                return self._build_success_result(app_info.name, "window_focused", target)
+                return self._build_success_result(
+                    app_info.name, "window_focused", target,
+                    execution_status=ExecutionStatus.VERIFIED,
+                    extra_data={"window_detected": True, "process_running": True}
+                )
 
             try:
                 # 1. Direct AppID or shell:AppsFolder launch (Windows Store / UWP apps)
                 if app_info.app_id or target.lower().startswith("shell:appsfolder\\"):
                     shell_target = target if target.lower().startswith("shell:appsfolder\\") else f"shell:AppsFolder\\{app_info.app_id}"
                     os.startfile(shell_target)
-                    import time; time.sleep(0.3)
-                    return self._build_success_result(app_info.name, "store_app", shell_target)
+                    status, meta = _verify_app_launch(app_info.name, target, timeout=0.6)
+                    return self._build_success_result(app_info.name, "store_app", shell_target, execution_status=status, extra_data=meta)
 
                 # 2. Registered URI Protocol launch (e.g. whatsapp:, ms-settings:, ms-clock:)
                 if app_info.protocol_uri:
                     os.startfile(app_info.protocol_uri)
-                    import time; time.sleep(0.3)
-                    return self._build_success_result(app_info.name, "protocol_app", app_info.protocol_uri)
+                    status, meta = _verify_app_launch(app_info.name, target, timeout=0.5)
+                    return self._build_success_result(app_info.name, "protocol_app", app_info.protocol_uri, execution_status=status, extra_data=meta)
 
                 # 3. Android companion package launch (via ADB bridge if available)
                 if app_info.package_name:
@@ -421,17 +524,18 @@ class OpenAppTool(BaseTool):
                     if adb_bridge.is_available:
                         launched = adb_bridge.launch_package(app_info.package_name)
                         if launched:
-                            return self._build_success_result(app_info.name, "android_package", app_info.package_name)
+                            return self._build_success_result(app_info.name, "android_package", app_info.package_name, execution_status=ExecutionStatus.STARTED)
 
                 # 4. Direct verified Win32 executable or .lnk launch
+                spawned_pid = None
                 if target.lower().endswith(".lnk") or os.path.exists(target):
                     os.startfile(target)
                 else:
-                    subprocess.Popen([target], shell=False)
+                    proc = subprocess.Popen([target], shell=False)
+                    spawned_pid = getattr(proc, "pid", None)
 
-                import time
-                time.sleep(0.3)
-                return self._build_success_result(app_info.name, "desktop_app", target)
+                status, meta = _verify_app_launch(app_info.name, target, pid=spawned_pid, timeout=0.8)
+                return self._build_success_result(app_info.name, "desktop_app", target, execution_status=status, extra_data=meta)
             except Exception as ex:
                 logger.warning(f"Local app launch failed for '{app_name}', falling back to web: {ex}")
 
@@ -439,16 +543,24 @@ class OpenAppTool(BaseTool):
         if clean_name in WEB_APP_URLS:
             fallback_url = WEB_APP_URLS[clean_name]
             try:
-                from app.tools.browser import launch_browser_url
-                launch_browser_url(fallback_url)
-                return self._build_success_result(app_name, "browser_fallback", fallback_url)
+                from app.tools.browser import launch_browser_url_verified
+                ok, br_status, br_err = launch_browser_url_verified(fallback_url)
+                if ok:
+                    return self._build_success_result(app_name, "browser_fallback", fallback_url, execution_status=br_status)
+                return ToolResult(
+                    tool_name=self.name,
+                    success=False,
+                    execution_status=br_status,
+                    message=f"Boss, I couldn't open {app_name} in your browser.",
+                    error=br_err or "BROWSER_LAUNCH_FAILED"
+                )
             except Exception as web_ex:
                 logger.error(f"Failed to open browser for '{app_name}': {web_ex}")
 
         # 3. Partial Web App matching or Search Fallback
         fallback_url = None
         for key, url in WEB_APP_URLS.items():
-            if key in clean_name or clean_name in key:
+            if len(key) >= 3 and (key in clean_name or clean_name in key):
                 fallback_url = url
                 break
 
@@ -461,9 +573,17 @@ class OpenAppTool(BaseTool):
 
         if fallback_url:
             try:
-                from app.tools.browser import launch_browser_url
-                launch_browser_url(fallback_url)
-                return self._build_success_result(app_name, "browser_fallback", fallback_url)
+                from app.tools.browser import launch_browser_url_verified
+                ok, br_status, br_err = launch_browser_url_verified(fallback_url)
+                if ok:
+                    return self._build_success_result(app_name, "browser_fallback", fallback_url, execution_status=br_status)
+                return ToolResult(
+                    tool_name=self.name,
+                    success=False,
+                    execution_status=br_status,
+                    message=f"Boss, I couldn't open {app_name} in your browser.",
+                    error=br_err or "BROWSER_LAUNCH_FAILED"
+                )
             except Exception as web_ex:
                 logger.error(f"Failed to open browser for '{app_name}': {web_ex}")
 
@@ -474,7 +594,14 @@ class OpenAppTool(BaseTool):
             error="APP_NOT_FOUND"
         )
 
-    def _build_success_result(self, app_name: str, mode: str, target: str) -> ToolResult:
+    def _build_success_result(
+        self,
+        app_name: str,
+        mode: str,
+        target: str,
+        execution_status: ExecutionStatus = ExecutionStatus.STARTED,
+        extra_data: Optional[Dict[str, Any]] = None
+    ) -> ToolResult:
         # Standard clean app launch response: opens directly without asking redundant questions
         if mode == "browser_fallback":
             msg = f"Opening {app_name.title()} in your browser, boss."
@@ -483,11 +610,15 @@ class OpenAppTool(BaseTool):
         else:
             msg = f"Opening {app_name.title()}, boss."
         url_target = target if (isinstance(target, str) and (target.startswith("http://") or target.startswith("https://"))) else None
+        payload = {"app_name": app_name, "target": target, "mode": mode, "url": url_target}
+        if extra_data:
+            payload.update(extra_data)
         return ToolResult(
             tool_name=self.name,
             success=True,
+            execution_status=execution_status,
             message=msg,
-            data={"app_name": app_name, "target": target, "mode": mode, "url": url_target}
+            data=payload
         )
 
 
@@ -513,9 +644,17 @@ class CloseAppTool(BaseTool):
             )
 
         clean_name = app_name.strip().lower()
-        target_patterns = [clean_name]
+        if not clean_name:
+            return ToolResult(
+                tool_name=self.name,
+                success=False,
+                execution_status=ExecutionStatus.FAILED,
+                message="Boss, please tell me which application to close.",
+                error="MISSING_APP_NAME",
+            )
+        target_patterns = {clean_name, f"{clean_name}.exe"}
 
-        # Aliases for process names
+        # Aliases for exact process names (prevents short substring kills like 'code' hitting unrelated processes)
         alias_proc = {
             "chrome": ["chrome.exe"],
             "google chrome": ["chrome.exe"],
@@ -526,35 +665,91 @@ class CloseAppTool(BaseTool):
             "notepad": ["notepad.exe"],
             "calculator": ["calculatorapp.exe", "calculator.exe", "calc.exe"],
             "edge": ["msedge.exe"],
-            "microsoft edge": ["msedge.exe"]
+            "microsoft edge": ["msedge.exe"],
         }
         if clean_name in alias_proc:
-            target_patterns.extend(alias_proc[clean_name])
+            target_patterns.update(alias_proc[clean_name])
 
-        closed_count = 0
+        protected_system_procs = {
+            "csrss.exe", "winlogon.exe", "lsass.exe", "services.exe",
+            "explorer.exe", "dwm.exe", "taskhostw.exe", "smss.exe", "svchost.exe",
+        }
+        self_pid = os.getpid()
+
+        candidate_procs = []
+        access_denied_count = 0
         for proc in psutil.process_iter(['pid', 'name']):
             try:
+                pid = proc.info.get('pid')
                 pname = proc.info['name'].lower() if proc.info['name'] else ""
-                if any(p in pname for p in target_patterns):
-                    proc.terminate()
-                    closed_count += 1
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                if not pname or pid == self_pid or pname in protected_system_procs:
+                    continue
+                pstem = Path(pname).stem
+                if pname in target_patterns or pstem in target_patterns:
+                    candidate_procs.append((proc, pname))
+            except psutil.AccessDenied:
+                access_denied_count += 1
+            except (psutil.NoSuchProcess, psutil.ZombieProcess):
                 continue
 
-        if closed_count > 0:
+        distinct_names = sorted({pname for _, pname in candidate_procs})
+        if len(distinct_names) > 1 and clean_name not in alias_proc:
             return ToolResult(
                 tool_name=self.name,
-                success=True,
-                message=f"Closed {app_name}.",
-                data={"closed_processes": closed_count}
+                success=False,
+                execution_status=ExecutionStatus.ACCEPTED,
+                message=f"Boss, multiple processes match '{app_name}': {', '.join(distinct_names)}. Which one should I close?",
+                needs_clarification=True,
+                clarification_type="app_choice",
+                options=distinct_names,
             )
-        else:
+
+        targeted_procs = []
+        for proc, _ in candidate_procs:
+            try:
+                proc.terminate()
+                targeted_procs.append(proc)
+            except psutil.AccessDenied:
+                access_denied_count += 1
+            except (psutil.NoSuchProcess, psutil.ZombieProcess):
+                continue
+
+        if targeted_procs:
+            gone, alive = psutil.wait_procs(targeted_procs, timeout=1.5)
+            closed_count = len(gone)
+            if alive and closed_count == 0:
+                return ToolResult(
+                    tool_name=self.name,
+                    success=False,
+                    execution_status=ExecutionStatus.FAILED,
+                    message=f"Boss, I sent a close signal to {app_name}, but {len(alive)} process(es) are still running.",
+                    error="PROCESS_STILL_RUNNING",
+                    data={"closed_processes": 0, "still_running": len(alive)}
+                )
             return ToolResult(
                 tool_name=self.name,
                 success=True,
-                message=f"Boss, {app_name} is not currently running.",
+                execution_status=ExecutionStatus.VERIFIED if not alive else ExecutionStatus.STARTED,
+                message=f"Closed {app_name}." if not alive else f"Terminated {closed_count} process(es) for {app_name}; {len(alive)} shutting down.",
+                data={"closed_processes": closed_count, "still_running": len(alive), "verified": not alive}
+            )
+        if access_denied_count > 0:
+            return ToolResult(
+                tool_name=self.name,
+                success=False,
+                execution_status=ExecutionStatus.FAILED,
+                message=f"Boss, permission was denied while trying to close {app_name}.",
+                error="ACCESS_DENIED",
                 data={"closed_processes": 0}
             )
+        return ToolResult(
+            tool_name=self.name,
+            success=False,
+            execution_status=ExecutionStatus.FAILED,
+            message=f"Boss, {app_name} is not currently running.",
+            error="APP_NOT_RUNNING",
+            data={"closed_processes": 0}
+        )
 
 # ==========================================
 # Tool: list_installed_apps

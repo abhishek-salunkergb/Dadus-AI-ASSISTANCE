@@ -2,10 +2,12 @@
 import pytest
 from fastapi.testclient import TestClient
 from app.api.server import app
+from app.devices.device_manager import device_manager
 
 @pytest.fixture
 def client():
-    return TestClient(app)
+    owner_secret = device_manager.get_or_create_hub_secret()
+    return TestClient(app, headers={"Authorization": f"Bearer {owner_secret}"})
 
 def test_api_status_endpoint(client):
     """Verify /api/status returns assistant details and tools."""

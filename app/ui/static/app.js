@@ -77,16 +77,158 @@ document.addEventListener('DOMContentLoaded', () => {
   const sessionId = 'session_' + Math.random().toString(36).substring(2, 9);
   let memoryCache = [];
 
-  // Zero-friction Auto-Enrollment on App Launch
+  // Authenticated Device & Owner Session Management
   let dadusDeviceId = localStorage.getItem('dadus_device_id') || null;
   let dadusDeviceToken = localStorage.getItem('dadus_device_token') || null;
+  let dadusDeviceRole = localStorage.getItem('dadus_device_role') || null;
+  let wsInstance = null;
 
-  async function autoEnrollThisDevice() {
+  function setAuthCredentials(deviceId, token, role) {
+    dadusDeviceId = deviceId || null;
+    dadusDeviceToken = token || null;
+    dadusDeviceRole = role || 'companion';
+    if (dadusDeviceId) localStorage.setItem('dadus_device_id', dadusDeviceId);
+    else localStorage.removeItem('dadus_device_id');
+    if (dadusDeviceToken) localStorage.setItem('dadus_device_token', dadusDeviceToken);
+    else localStorage.removeItem('dadus_device_token');
+    if (dadusDeviceRole) localStorage.setItem('dadus_device_role', dadusDeviceRole);
+    else localStorage.removeItem('dadus_device_role');
+    updateAuthBadgeUI();
+  }
+
+  function clearAuthCredentials() {
+    setAuthCredentials(null, null, null);
+    if (wsInstance) {
+      try { wsInstance.close(); } catch (e) {}
+      wsInstance = null;
+    }
+  }
+
+  function updateAuthBadgeUI() {
+    const badge = document.getElementById('currentDeviceBadge');
+    const signOutBtn = document.getElementById('btnSignOutDevice');
+    const meta = document.getElementById('currentDeviceMeta');
+    const genBtn = document.getElementById('btnGeneratePairingCode');
+    if (dadusDeviceToken) {
+      if (badge) {
+        badge.textContent = (dadusDeviceRole === 'owner') ? 'OWNER AUTHENTICATED' : 'DEVICE PAIRED';
+        badge.style.background = 'rgba(16, 185, 129, 0.2)';
+        badge.style.color = '#10b981';
+      }
+      if (signOutBtn) signOutBtn.style.display = 'inline-block';
+      if (genBtn) genBtn.style.display = (dadusDeviceRole === 'owner') ? 'inline-block' : 'none';
+      if (meta) {
+        meta.textContent = `ID: ${dadusDeviceId || 'host_owner'} • Role: ${dadusDeviceRole || 'companion'} • Token Active`;
+      }
+    } else {
+      if (badge) {
+        badge.textContent = 'AUTH REQUIRED';
+        badge.style.background = 'rgba(245, 158, 11, 0.2)';
+        badge.style.color = '#fbbf24';
+      }
+      if (signOutBtn) signOutBtn.style.display = 'none';
+      if (genBtn) genBtn.style.display = 'none';
+      if (meta) meta.textContent = 'Not paired yet. Enter a Pairing Code or Owner Hub Secret to connect.';
+    }
+  }
+
+  function showAuthModal(reasonText = '') {
+    const modal = document.getElementById('authModal');
+    const errEl = document.getElementById('authModalError');
+    if (errEl) {
+      if (reasonText) {
+        errEl.textContent = reasonText;
+        errEl.style.display = 'block';
+      } else {
+        errEl.style.display = 'none';
+      }
+    }
+    if (modal) modal.classList.add('active');
+  }
+
+  function hideAuthModal() {
+    const modal = document.getElementById('authModal');
+    if (modal) modal.classList.remove('active');
+  }
+
+  async function apiFetch(url, options = {}) {
+    const opts = { ...options };
+    const headers = { ...(opts.headers || {}) };
+    if (dadusDeviceToken) headers['Authorization'] = `Bearer ${dadusDeviceToken}`;
+    if (dadusDeviceId) headers['X-Device-ID'] = dadusDeviceId;
+    opts.headers = headers;
+
+    const res = await fetch(url, opts);
+    if (res.status === 401 && url !== '/api/devices/auto-enroll' && url !== '/api/devices/pair') {
+      clearAuthCredentials();
+      showAuthModal('Session credentials expired, revoked, or missing. Please authenticate.');
+    }
+    return res;
+  }
+
+  async function submitPairingSecret(secretValue) {
+    const clean = (secretValue || '').trim();
+    if (!clean) throw new Error('Please enter a Pairing Code or Owner Hub Secret.');
+
+    const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+    const isAndroid = /Android/i.test(navigator.userAgent);
+    const platformName = isAndroid ? 'Android Companion' : (isMobile ? 'Mobile Companion' : 'Web Workstation');
+    const devType = isAndroid ? 'android_mobile' : 'web_client';
+    const looksLikePairingCode = clean.length <= 16 && /^[A-Za-z0-9_-]+$/.test(clean);
+
+    // Always exchange a pairing code or Owner Hub Secret for a rotatable, revocable device token
+    // so permanent owner hub secrets are never persisted in browser localStorage.
+    const res = await fetch('/api/devices/auto-enroll', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        device_name: `${platformName} (${navigator.platform || 'Device'})`,
+        device_type: devType,
+        pairing_code: looksLikePairingCode ? clean.toUpperCase() : null,
+        owner_token: looksLikePairingCode ? null : clean,
+        role: looksLikePairingCode ? 'companion' : 'owner',
+        capabilities: isMobile
+          ? ['audio_playback', 'microphone', 'local_app_execution', 'hardware_media_keys', 'system_notifications']
+          : (looksLikePairingCode
+            ? ['audio_playback', 'system_notifications']
+            : ['audio_playback', 'microphone', 'screen_capture', 'local_app_execution', 'hardware_media_keys', 'system_notifications'])
+      })
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || `Authentication failed (HTTP ${res.status})`);
+    }
+    setAuthCredentials(data.device_id, data.auth_token, data.role || 'companion');
+    hideAuthModal();
+    initWebSocket();
+    initializeAuthenticatedViews();
+    return data;
+  }
+
+  async function verifyOrReconnectStoredDevice() {
+    updateAuthBadgeUI();
+    if (!dadusDeviceToken) return false;
+
     try {
       const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
       const isAndroid = /Android/i.test(navigator.userAgent);
-      const platformName = isAndroid ? "Android Companion" : (isMobile ? "Mobile Companion" : "Web Workstation");
-      const devType = isAndroid ? "android_mobile" : (isMobile ? "web_client" : "web_client");
+      const platformName = isAndroid ? 'Android Companion' : (isMobile ? 'Mobile Companion' : 'Web Workstation');
+      const devType = isAndroid ? 'android_mobile' : 'web_client';
+
+      // Verify Owner Hub Secret or stored device token
+      if (!dadusDeviceId || dadusDeviceId === 'host_owner') {
+        const vRes = await fetch('/api/devices/verify', {
+          headers: { 'Authorization': `Bearer ${dadusDeviceToken}` }
+        });
+        if (vRes.ok) {
+          const vData = await vRes.json();
+          setAuthCredentials(vData.device?.device_id || 'host_owner', dadusDeviceToken, vData.role || 'owner');
+          return true;
+        }
+        clearAuthCredentials();
+        return false;
+      }
 
       const res = await fetch('/api/devices/auto-enroll', {
         method: 'POST',
@@ -104,17 +246,17 @@ document.addEventListener('DOMContentLoaded', () => {
 
       if (res.ok) {
         const enrollment = await res.json();
-        dadusDeviceId = enrollment.device_id;
-        dadusDeviceToken = enrollment.auth_token;
-        localStorage.setItem('dadus_device_id', dadusDeviceId);
-        localStorage.setItem('dadus_device_token', dadusDeviceToken);
-        console.log('[DADUS] Zero-friction device ready:', dadusDeviceId);
+        setAuthCredentials(enrollment.device_id, enrollment.auth_token, enrollment.role || 'companion');
+        return true;
+      } else if (res.status === 401 || res.status === 403) {
+        clearAuthCredentials();
+        return false;
       }
     } catch (e) {
-      console.debug('[DADUS] Device enrollment notice:', e);
+      console.debug('[DADUS] Device verification notice:', e);
     }
+    return false;
   }
-  autoEnrollThisDevice();
 
   // Set Dynamic Contextual Greeting
   function updateGreeting() {
@@ -197,13 +339,30 @@ document.addEventListener('DOMContentLoaded', () => {
   // ==========================================================================
   // 4. WebSocket Live Voice-State Synchronization
   // ==========================================================================
-  function initWebSocket() {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws/voice-state`;
-    let ws = null;
+  async function initWebSocket() {
+    if (!dadusDeviceToken) {
+      if (statePing) statePing.textContent = 'AUTH REQUIRED';
+      return;
+    }
+    if (wsInstance && (wsInstance.readyState === WebSocket.OPEN || wsInstance.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
 
     try {
-      ws = new WebSocket(wsUrl);
+      // Acquire short-lived single-use WS ticket over authenticated HTTP POST
+      const ticketRes = await apiFetch('/api/ws-ticket', { method: 'POST' });
+      if (!ticketRes.ok) {
+        if (statePing) statePing.textContent = 'UNAUTHORIZED';
+        return;
+      }
+      const ticketData = await ticketRes.json();
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const params = new URLSearchParams({ ticket: ticketData.ticket });
+      if (ticketData.device_id || dadusDeviceId) params.set('device_id', ticketData.device_id || dadusDeviceId);
+      const wsUrl = `${protocol}//${window.location.host}/ws/voice-state?${params.toString()}`;
+
+      const ws = new WebSocket(wsUrl);
+      wsInstance = ws;
 
       ws.onopen = () => {
         if (statePing) statePing.textContent = 'NEURAL LINK ACTIVE';
@@ -218,9 +377,15 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch (e) {}
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
+        if (wsInstance === ws) wsInstance = null;
+        if (ev && ev.code === 1008) {
+          if (statePing) statePing.textContent = 'UNAUTHORIZED';
+          clearAuthCredentials();
+          return;
+        }
         if (statePing) statePing.textContent = 'STANDBY';
-        setTimeout(initWebSocket, 3000);
+        if (dadusDeviceToken) setTimeout(initWebSocket, 3000);
       };
 
       ws.onerror = () => {
@@ -230,7 +395,6 @@ document.addEventListener('DOMContentLoaded', () => {
       console.warn('[DADUS] WebSocket not available, relying on REST polling.');
     }
   }
-  initWebSocket();
 
   // ==========================================================================
   // 5. Dual Siri Chime Synthesis
@@ -389,7 +553,11 @@ document.addEventListener('DOMContentLoaded', () => {
   async function triggerBackendListen() {
     setSystemState('listening', 'Microphone active. Speak now...');
     try {
-      const res = await fetch('/api/voice/listen', { method: 'POST' });
+      const res = await apiFetch('/api/voice/listen', { method: 'POST' });
+      if (!res.ok) {
+        setSystemState('error', `Authentication required (HTTP ${res.status}).`);
+        return;
+      }
       const data = await res.json();
       if (data.success && data.transcription) {
         dispatchUserCommand(data.transcription);
@@ -446,18 +614,14 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     try {
-      const headers = { 'Content-Type': 'application/json' };
-      if (dadusDeviceId) headers['X-Device-ID'] = dadusDeviceId;
-      if (dadusDeviceToken) headers['Authorization'] = `Bearer ${dadusDeviceToken}`;
-
-      const response = await fetch('/api/chat', {
+      const response = await apiFetch('/api/chat', {
         method: 'POST',
-        headers: headers,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message: command,
           session_id: sessionId,
           speak_response: audioEnabled,
-          device_id: dadusDeviceId || 'host_windows_pc'
+          device_id: dadusDeviceId || 'host_owner'
         })
       });
 
@@ -481,9 +645,10 @@ document.addEventListener('DOMContentLoaded', () => {
         renderClarificationOptions(data.options);
       }
 
-      // Handle assistant response
+      // Handle assistant response (reflect error/failure states accurately)
       appendDialogue('assistant', data.text, data.tool_called, data.tool_result);
-      setSystemState('speaking', data.text);
+      const isFailure = data.status === 'ERROR' || data.execution_status === 'FAILED' || data.execution_status === 'UNSUPPORTED';
+      setSystemState(isFailure ? 'error' : 'speaking', data.text);
 
       // Automatically launch web link in user browser tab (e.g. YouTube, Spotify, Web apps)
       if (data.tool_result && data.tool_result.data) {
@@ -671,9 +836,10 @@ document.addEventListener('DOMContentLoaded', () => {
   async function loadAgendaData() {
     try {
       const [scheduleRes, tasksRes] = await Promise.all([
-        fetch('/api/schedule'),
-        fetch('/api/tasks')
+        apiFetch('/api/schedule'),
+        apiFetch('/api/tasks')
       ]);
+      if (!scheduleRes.ok || !tasksRes.ok) return;
 
       const scheduleData = await scheduleRes.json();
       const tasksData = await tasksRes.json();
@@ -729,16 +895,16 @@ document.addEventListener('DOMContentLoaded', () => {
   // Complete Task Action
   window.completeTask = async function(taskId) {
     try {
-      await fetch(`/api/tasks/${taskId}/complete`, { method: 'POST' });
-      loadAgendaData();
+      const res = await apiFetch(`/api/tasks/${taskId}/complete`, { method: 'POST' });
+      if (res.ok) loadAgendaData();
     } catch (e) {}
   };
 
   // Delete Task Action
   window.deleteTask = async function(taskId) {
     try {
-      await fetch(`/api/tasks/${taskId}`, { method: 'DELETE' });
-      loadAgendaData();
+      const res = await apiFetch(`/api/tasks/${taskId}`, { method: 'DELETE' });
+      if (res.ok) loadAgendaData();
     } catch (e) {
       console.error('[DADUS] Failed to delete task:', e);
     }
@@ -752,13 +918,15 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!title) return;
 
       try {
-        await fetch('/api/tasks', {
+        const res = await apiFetch('/api/tasks', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ title, priority: 'medium' })
         });
-        newTaskTitle.value = '';
-        loadAgendaData();
+        if (res.ok) {
+          newTaskTitle.value = '';
+          loadAgendaData();
+        }
       } catch (e) {}
     });
   }
@@ -770,7 +938,8 @@ document.addEventListener('DOMContentLoaded', () => {
   // ==========================================================================
   async function loadMemoryData() {
     try {
-      const res = await fetch('/api/memory');
+      const res = await apiFetch('/api/memory');
+      if (!res.ok) return;
       const data = await res.json();
       memoryCache = data.memories || [];
       renderMemoryCards(memoryCache);
@@ -798,8 +967,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
   window.forgetMemory = async function(key) {
     try {
-      await fetch(`/api/memory/${encodeURIComponent(key)}`, { method: 'DELETE' });
-      loadMemoryData();
+      const res = await apiFetch(`/api/memory/${encodeURIComponent(key)}`, { method: 'DELETE' });
+      if (res.ok) loadMemoryData();
     } catch (e) {}
   };
 
@@ -814,14 +983,16 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!key || !value) return;
 
       try {
-        await fetch('/api/memory', {
+        const res = await apiFetch('/api/memory', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ key, value, category })
         });
-        memoryKeyInput.value = '';
-        memoryValueInput.value = '';
-        loadMemoryData();
+        if (res.ok) {
+          memoryKeyInput.value = '';
+          memoryValueInput.value = '';
+          loadMemoryData();
+        }
       } catch (e) {}
     });
   }
@@ -846,7 +1017,8 @@ document.addEventListener('DOMContentLoaded', () => {
   // ==========================================================================
   async function loadAuditLogs() {
     try {
-      const res = await fetch('/api/logs?limit=40');
+      const res = await apiFetch('/api/logs?limit=40');
+      if (!res.ok) return;
       const data = await res.json();
       const logs = data.logs || [];
 
@@ -877,7 +1049,8 @@ document.addEventListener('DOMContentLoaded', () => {
   // ==========================================================================
   async function loadToolsMatrix() {
     try {
-      const res = await fetch('/api/mcp/tools');
+      const res = await apiFetch('/api/mcp/tools');
+      if (!res.ok) return;
       const data = await res.json();
       const tools = data.tools || [];
 
@@ -934,7 +1107,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   async function resolveConfirmation(confId, confirmed) {
     try {
-      const res = await fetch('/api/confirm', {
+      const res = await apiFetch('/api/confirm', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -944,6 +1117,11 @@ document.addEventListener('DOMContentLoaded', () => {
         })
       });
       const data = await res.json();
+      if (!res.ok) {
+        appendDialogue('assistant', data.detail || `Confirmation failed (HTTP ${res.status}).`);
+        setSystemState('error', data.detail || 'Confirmation failed');
+        return;
+      }
       appendDialogue('assistant', data.message);
       setSystemState('idle', data.message);
     } catch (e) {}
@@ -989,7 +1167,8 @@ document.addEventListener('DOMContentLoaded', () => {
     recruiterEmailsList.innerHTML = '<div class="empty-state">Scanning recruiter communications & threads...</div>';
     try {
       const url = categoryFilter && categoryFilter !== 'all' ? `/api/gmail/insights?category=${encodeURIComponent(categoryFilter)}` : '/api/gmail/insights';
-      const res = await fetch(url);
+      const res = await apiFetch(url);
+      if (!res.ok) return;
       const data = await res.json();
       const results = (data.data && data.data.results) ? data.data.results : [];
 
@@ -1052,21 +1231,25 @@ document.addEventListener('DOMContentLoaded', () => {
   async function syncAutostart() {
     if (!autostartToggle) return;
     try {
-      const res = await fetch('/api/system/autostart');
+      const res = await apiFetch('/api/system/autostart');
+      if (!res.ok) return;
       const data = await res.json();
       autostartToggle.checked = !!data.enabled;
     } catch (e) {}
   }
-  syncAutostart();
 
   if (autostartToggle) {
     autostartToggle.addEventListener('change', async () => {
       try {
-        await fetch('/api/system/autostart', {
+        const res = await apiFetch('/api/system/autostart', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ enabled: autostartToggle.checked })
         });
+        if (!res.ok) {
+          autostartToggle.checked = !autostartToggle.checked;
+          return;
+        }
         const startupBootToggle = document.getElementById('perm_startup_boot');
         if (startupBootToggle) startupBootToggle.checked = autostartToggle.checked;
       } catch (e) {}
@@ -1076,7 +1259,8 @@ document.addEventListener('DOMContentLoaded', () => {
   // System Capability Permissions Controller
   async function syncPermissions() {
     try {
-      const res = await fetch('/api/system/permissions');
+      const res = await apiFetch('/api/system/permissions');
+      if (!res.ok) return;
       const data = await res.json();
       document.querySelectorAll('.perm-toggle').forEach(input => {
         const permKey = input.dataset.perm;
@@ -1099,11 +1283,16 @@ document.addEventListener('DOMContentLoaded', () => {
       const statusEl = document.getElementById('permSaveStatus');
       try {
         if (statusEl) statusEl.textContent = 'Saving...';
-        await fetch('/api/system/permissions', {
+        const res = await apiFetch('/api/system/permissions', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ permission: permKey, enabled: isEnabled })
         });
+        if (!res.ok) {
+          input.checked = !isEnabled;
+          if (statusEl) statusEl.textContent = `Denied (HTTP ${res.status})`;
+          return;
+        }
         if (statusEl) {
           statusEl.textContent = 'Saved';
           setTimeout(() => { if (statusEl.textContent === 'Saved') statusEl.textContent = ''; }, 2000);
@@ -1112,6 +1301,7 @@ document.addEventListener('DOMContentLoaded', () => {
           autostartToggle.checked = isEnabled;
         }
       } catch (err) {
+        input.checked = !isEnabled;
         if (statusEl) statusEl.textContent = 'Error saving';
         console.error('Failed to update permission:', err);
       }
@@ -1131,18 +1321,24 @@ document.addEventListener('DOMContentLoaded', () => {
     const isAndroid = /Android/i.test(navigator.userAgent);
     const platformName = isAndroid ? "Android Companion" : (isMobile ? "Mobile Companion" : "Web Workstation");
     const currentTitle = document.getElementById('currentDeviceTitle');
-    const currentMeta = document.getElementById('currentDeviceMeta');
     if (currentTitle) {
       currentTitle.textContent = `${platformName} (${navigator.platform || 'Client'})`;
     }
-    if (currentMeta) {
-      const devId = localStorage.getItem('dadus_device_id') || 'Enrolled in Session';
-      currentMeta.textContent = `ID: ${devId} • Hardware Access: Active • Continuous Sync: Ready`;
+    updateAuthBadgeUI();
+
+    if (!dadusDeviceToken) {
+      const container = document.getElementById('devicesListContainer');
+      const badge = document.getElementById('deviceCountBadge');
+      if (badge) badge.textContent = 'Locked';
+      if (container) {
+        container.innerHTML = '<div class="empty-state">Authenticate above with a Pairing Code or Owner Hub Secret to manage connected devices.</div>';
+      }
+      return;
     }
 
     // 2. Fetch Enrolled Devices from Server
     try {
-      const devRes = await fetch('/api/devices');
+      const devRes = await apiFetch('/api/devices');
       if (devRes.ok) {
         const dData = await devRes.json();
         const container = document.getElementById('devicesListContainer');
@@ -1151,27 +1347,45 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (container) {
           if (!dData.devices || dData.devices.length === 0) {
-            container.innerHTML = '<div class="empty-state">No external devices paired yet. Attached USB/ADB phones or local mobile apps will auto-appear here.</div>';
+            container.innerHTML = '<div class="empty-state">No external devices paired yet. Generate a Pairing Code or attach USB/ADB phones.</div>';
           } else {
             container.innerHTML = dData.devices.map(d => {
-              const icon = d.device_type === 'android_mobile' ? '📱' : (d.device_type === 'desktop' ? '🖥️' : '💻');
+              const icon = d.device_type === 'android_mobile' ? '📱' : (d.device_type === 'desktop' || d.device_type === 'windows_desktop' ? '🖥️' : '💻');
               const caps = (d.capabilities || []).map(c => `<span style="font-size: 0.68rem; background: rgba(255,255,255,0.06); padding: 1px 6px; border-radius: 4px; color: #94a3b8;">${c.replace(/_/g, ' ')}</span>`).join(' ');
+              const canRevoke = (dadusDeviceRole === 'owner' || d.device_id === dadusDeviceId);
               return `
                 <div class="device-item-card">
                   <div class="device-card-left">
                     <div class="device-icon-box">${icon}</div>
                     <div>
-                      <div style="font-size: 0.88rem; font-weight: 600; color: #f1f5f9;">${d.device_name || 'Companion Device'}</div>
+                      <div style="font-size: 0.88rem; font-weight: 600; color: #f1f5f9;">${d.name || d.device_name || 'Companion Device'} <span style="font-size: 0.68rem; color: #38bdf8; text-transform: uppercase;">[${d.role || 'companion'}]</span></div>
                       <div style="font-size: 0.75rem; color: #64748b; margin-top: 1px;">Type: ${d.device_type} • ID: ${d.device_id.substring(0, 16)}...</div>
                       <div style="margin-top: 4px; display: flex; gap: 4px; flex-wrap: wrap;">${caps}</div>
                     </div>
                   </div>
-                  <div class="badge" style="background: rgba(16, 185, 129, 0.15); color: #10b981; font-size: 0.72rem; padding: 2px 8px; border-radius: 6px;">
-                    ONLINE
+                  <div style="display: flex; align-items: center; gap: 6px;">
+                    <div class="badge" style="background: rgba(16, 185, 129, 0.15); color: #10b981; font-size: 0.72rem; padding: 2px 8px; border-radius: 6px;">
+                      ACTIVE
+                    </div>
+                    ${canRevoke ? `<button class="btn-revoke-device" data-revoke-id="${d.device_id}" style="padding: 3px 8px; background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.4); border-radius: 6px; color: #f87171; font-size: 0.72rem; cursor: pointer;">Revoke</button>` : ''}
                   </div>
                 </div>
               `;
             }).join('');
+
+            container.querySelectorAll('.btn-revoke-device').forEach(btn => {
+              btn.addEventListener('click', async () => {
+                const targetId = btn.getAttribute('data-revoke-id');
+                btn.textContent = 'Revoking...';
+                const rRes = await apiFetch(`/api/devices/${encodeURIComponent(targetId)}/revoke`, { method: 'POST' });
+                if (rRes.ok) {
+                  if (targetId === dadusDeviceId) clearAuthCredentials();
+                  loadDevicesData();
+                } else {
+                  btn.textContent = 'Denied';
+                }
+              });
+            });
           }
         }
       }
@@ -1183,6 +1397,82 @@ document.addEventListener('DOMContentLoaded', () => {
     loadIndexedApps();
   }
 
+  // Pairing & Owner Auth UI Controls
+  const btnSubmitPairingSecret = document.getElementById('btnSubmitPairingSecret');
+  const pairingSecretInput = document.getElementById('pairingSecretInput');
+  const pairingCodeResult = document.getElementById('pairingCodeResult');
+  if (btnSubmitPairingSecret && pairingSecretInput) {
+    btnSubmitPairingSecret.addEventListener('click', async () => {
+      try {
+        btnSubmitPairingSecret.textContent = 'Connecting...';
+        const data = await submitPairingSecret(pairingSecretInput.value);
+        pairingSecretInput.value = '';
+        if (pairingCodeResult) {
+          pairingCodeResult.style.display = 'block';
+          pairingCodeResult.textContent = `Connected as ${data.role || 'companion'} (${data.device_id || 'host_owner'}).`;
+        }
+        loadDevicesData();
+      } catch (err) {
+        if (pairingCodeResult) {
+          pairingCodeResult.style.display = 'block';
+          pairingCodeResult.textContent = `Authentication failed: ${err.message}`;
+        }
+      } finally {
+        btnSubmitPairingSecret.textContent = 'Pair / Connect';
+      }
+    });
+  }
+
+  const btnSignOutDevice = document.getElementById('btnSignOutDevice');
+  if (btnSignOutDevice) {
+    btnSignOutDevice.addEventListener('click', () => {
+      clearAuthCredentials();
+      loadDevicesData();
+    });
+  }
+
+  const btnGeneratePairingCode = document.getElementById('btnGeneratePairingCode');
+  if (btnGeneratePairingCode) {
+    btnGeneratePairingCode.addEventListener('click', async () => {
+      try {
+        const res = await apiFetch('/api/devices/pairing-code', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ttl_seconds: 300, role: 'companion' })
+        });
+        const data = await res.json();
+        if (pairingCodeResult) {
+          pairingCodeResult.style.display = 'block';
+          pairingCodeResult.textContent = res.ok
+            ? `Single-use Pairing Code: ${data.pairing_code} (expires in ${data.expires_in_seconds}s)`
+            : (data.detail || 'Owner role required to generate pairing codes.');
+        }
+      } catch (e) {}
+    });
+  }
+
+  const authModalSubmitBtn = document.getElementById('authModalSubmitBtn');
+  const authModalCancelBtn = document.getElementById('authModalCancelBtn');
+  const authModalInput = document.getElementById('authModalInput');
+  if (authModalCancelBtn) {
+    authModalCancelBtn.addEventListener('click', hideAuthModal);
+  }
+  if (authModalSubmitBtn && authModalInput) {
+    authModalSubmitBtn.addEventListener('click', async () => {
+      const errEl = document.getElementById('authModalError');
+      try {
+        await submitPairingSecret(authModalInput.value);
+        authModalInput.value = '';
+        if (errEl) errEl.style.display = 'none';
+      } catch (err) {
+        if (errEl) {
+          errEl.textContent = err.message;
+          errEl.style.display = 'block';
+        }
+      }
+    });
+  }
+
   async function loadIndexedApps(query = '') {
     const grid = document.getElementById('appsGridContainer');
     const subheading = document.getElementById('appsSubheading');
@@ -1190,7 +1480,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     try {
       const url = query ? `/api/apps?q=${encodeURIComponent(query)}` : '/api/apps';
-      const res = await fetch(url);
+      const res = await apiFetch(url);
       if (res.ok) {
         const data = await res.json();
         cachedAppsList = data.apps || [];
@@ -1230,13 +1520,13 @@ document.addEventListener('DOMContentLoaded', () => {
             btn.textContent = 'Opening...';
             btn.style.opacity = '0.6';
             try {
-              const openRes = await fetch('/api/apps/open', {
+              const openRes = await apiFetch('/api/apps/open', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ app_name: appName })
               });
               const oData = await openRes.json();
-              btn.textContent = oData.success ? 'Launched ✓' : 'Failed ✕';
+              btn.textContent = (openRes.ok && oData.success) ? 'Launched ✓' : 'Failed ✕';
               setTimeout(() => {
                 btn.textContent = 'Launch';
                 btn.style.opacity = '1';
@@ -1271,11 +1561,11 @@ document.addEventListener('DOMContentLoaded', () => {
     btnSyncHardware.addEventListener('click', async () => {
       btnSyncHardware.textContent = 'Scanning ADB...';
       try {
-        const res = await fetch('/api/devices/sync-attached', { method: 'POST' });
+        const res = await apiFetch('/api/devices/sync-attached', { method: 'POST' });
         const data = await res.json();
-        btnSyncHardware.textContent = `Synced (${data.synced_count || 0}) ✓`;
+        btnSyncHardware.textContent = res.ok ? `Synced (${data.synced_count || 0}) ✓` : 'Denied ✕';
         setTimeout(() => { btnSyncHardware.textContent = '🔄 Scan Mobile Devices'; }, 2000);
-        loadDevicesData();
+        if (res.ok) loadDevicesData();
       } catch (e) {
         btnSyncHardware.textContent = 'Scan Failed ✕';
         setTimeout(() => { btnSyncHardware.textContent = '🔄 Scan Mobile Devices'; }, 2000);
@@ -1289,13 +1579,13 @@ document.addEventListener('DOMContentLoaded', () => {
     btnSaveSnapshot.addEventListener('click', async () => {
       btnSaveSnapshot.textContent = 'Capturing...';
       try {
-        const res = await fetch('/api/workstation/save', {
+        const res = await apiFetch('/api/workstation/save', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name: 'manual_ui_snapshot' })
         });
         const data = await res.json();
-        btnSaveSnapshot.textContent = data.success ? 'Saved ✓' : 'Failed ✕';
+        btnSaveSnapshot.textContent = (res.ok && data.success) ? 'Saved ✓' : 'Failed ✕';
         setTimeout(() => { btnSaveSnapshot.textContent = '💾 Capture Snapshot'; }, 2000);
       } catch (e) {
         btnSaveSnapshot.textContent = 'Error ✕';
@@ -1309,13 +1599,13 @@ document.addEventListener('DOMContentLoaded', () => {
     btnRestoreSnapshot.addEventListener('click', async () => {
       btnRestoreSnapshot.textContent = 'Restoring...';
       try {
-        const res = await fetch('/api/workstation/restore', {
+        const res = await apiFetch('/api/workstation/restore', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name: 'manual_ui_snapshot' })
         });
         const data = await res.json();
-        btnRestoreSnapshot.textContent = data.success ? 'Restored ✓' : 'Failed ✕';
+        btnRestoreSnapshot.textContent = (res.ok && data.success) ? 'Restored ✓' : 'Failed ✕';
         setTimeout(() => { btnRestoreSnapshot.textContent = '⚡ Restore Snapshot'; }, 2000);
       } catch (e) {
         btnRestoreSnapshot.textContent = 'Error ✕';
@@ -1357,7 +1647,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   async function loadLlmSettings() {
     try {
-      const res = await fetch('/api/settings/llm');
+      const res = await apiFetch('/api/settings/llm');
       if (!res.ok) return;
       const data = await res.json();
       llmPresets = data.presets || {};
@@ -1411,7 +1701,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const statusEl = document.getElementById('llmActionStatus');
       if (statusEl) { statusEl.textContent = 'Testing connection...'; statusEl.style.color = '#94a3b8'; }
       try {
-        const res = await fetch('/api/settings/llm/test', {
+        const res = await apiFetch('/api/settings/llm/test', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1423,8 +1713,8 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         const data = await res.json();
         if (statusEl) {
-          statusEl.textContent = data.message || (data.success ? 'Connected!' : 'Failed.');
-          statusEl.style.color = data.success ? '#10b981' : '#f87171';
+          statusEl.textContent = res.ok ? (data.message || (data.success ? 'Connected!' : 'Failed.')) : (data.detail || 'Unauthorized');
+          statusEl.style.color = (res.ok && data.success) ? '#10b981' : '#f87171';
         }
       } catch (err) {
         if (statusEl) { statusEl.textContent = 'Test request failed.'; statusEl.style.color = '#f87171'; }
@@ -1438,7 +1728,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const statusEl = document.getElementById('llmActionStatus');
       if (statusEl) { statusEl.textContent = 'Saving configuration...'; statusEl.style.color = '#94a3b8'; }
       try {
-        const res = await fetch('/api/settings/llm', {
+        const res = await apiFetch('/api/settings/llm', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1463,7 +1753,8 @@ document.addEventListener('DOMContentLoaded', () => {
   // Device Hardware and Profile Inspector
   async function loadDeviceInfo() {
     try {
-      const res = await fetch('/api/device/info');
+      const res = await apiFetch('/api/device/info');
+      if (!res.ok) return;
       const data = await res.json();
       if (!data.success || !data.device) return;
       const dev = data.device;
@@ -1504,9 +1795,20 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  loadDeviceInfo();
+  function initializeAuthenticatedViews() {
+    if (!dadusDeviceToken) return;
+    if (dadusDeviceRole === 'owner') {
+      syncAutostart();
+      loadToolsMatrix();
+    }
+    loadDeviceInfo();
+  }
 
-  // Initial MCP Tool Matrix inspection in background
-  loadToolsMatrix();
+  verifyOrReconnectStoredDevice().then((verified) => {
+    if (verified) {
+      initWebSocket();
+      initializeAuthenticatedViews();
+    }
+  });
 
 });
