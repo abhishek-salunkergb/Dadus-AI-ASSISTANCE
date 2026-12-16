@@ -3,6 +3,7 @@ import os
 import sys
 import shutil
 import subprocess
+import threading
 import logging
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Tuple
@@ -43,14 +44,26 @@ class AppDetector:
     _cached_apps: Optional[Dict[str, AppInfo]] = None
     _cache_time: float = 0.0
     _CACHE_TTL_SECONDS: float = 600.0
+    _scan_lock = threading.Lock()
 
     @classmethod
     def get_installed_apps(cls, force_refresh: bool = False) -> Dict[str, AppInfo]:
-        """Scans registry, App Paths, StartApps (UWP), start menu, and PATH with fast caching."""
+        """Scans registry, App Paths, StartApps (UWP), start menu, and PATH with thread-safe caching."""
         import time
         now = time.time()
         if not force_refresh and cls._cached_apps is not None and (now - cls._cache_time < cls._CACHE_TTL_SECONDS):
             return cls._cached_apps
+
+        with cls._scan_lock:
+            now = time.time()
+            if not force_refresh and cls._cached_apps is not None and (now - cls._cache_time < cls._CACHE_TTL_SECONDS):
+                return cls._cached_apps
+
+            return cls._scan_installed_apps_locked(now)
+
+    @classmethod
+    def _scan_installed_apps_locked(cls, now: float) -> Dict[str, AppInfo]:
+        """Performs full installed-application discovery under _scan_lock."""
 
         apps: Dict[str, AppInfo] = {}
 
@@ -89,7 +102,8 @@ class AppDetector:
         # 3. Windows Modern Store Apps & UWP via Get-StartApps (shell:AppsFolder)
         try:
             ps_cmd = ["powershell.exe", "-NoProfile", "-Command", "Get-StartApps | ConvertTo-Json -Compress"]
-            out = subprocess.check_output(ps_cmd, stderr=subprocess.DEVNULL, timeout=4).decode("utf-8", errors="ignore")
+            cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+            out = subprocess.check_output(ps_cmd, stderr=subprocess.DEVNULL, timeout=8, creationflags=cflags).decode("utf-8", errors="ignore")
             import json
             start_apps_data = json.loads(out)
             if isinstance(start_apps_data, dict):
@@ -108,6 +122,38 @@ class AppDetector:
                         )
         except Exception as ex:
             logger.debug(f"Get-StartApps discovery note: {ex}")
+
+        # 3b. Fast Windows Store AppModel registry fallback for critical apps (e.g. WhatsApp/Telegram)
+        # Ensures cold PowerShell delays never drop installed Store messaging apps.
+        try:
+            import winreg
+            pkg_root = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+            store_aliases = {
+                "5319275A.WhatsAppDesktop": ("WhatsApp", "App"),
+                "TelegramMessengerLLP.TelegramDesktop": ("Telegram", "Telegram"),
+                "MSTeams": ("Microsoft Teams", "MSTeams"),
+            }
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, pkg_root) as pk:
+                pcount = winreg.QueryInfoKey(pk)[0]
+                for i in range(pcount):
+                    try:
+                        full_name = winreg.EnumKey(pk, i)
+                        for prefix, (disp_name, entry_id) in store_aliases.items():
+                            if full_name.startswith(prefix) and disp_name.lower() not in apps:
+                                parts = full_name.split("_")
+                                pub_id = parts[-1] if len(parts) >= 2 else ""
+                                if pub_id:
+                                    aumid = f"{prefix}_{pub_id}!{entry_id}"
+                                    apps[disp_name.lower()] = AppInfo(
+                                        name=disp_name,
+                                        executable_or_path=f"shell:AppsFolder\\{aumid}",
+                                        source="appmodel_reg",
+                                        app_id=aumid,
+                                    )
+                    except OSError:
+                        pass
+        except Exception as ex:
+            logger.debug(f"AppModel registry discovery note: {ex}")
 
         # 2. Windows Start Menu shortcuts (.lnk files)
         start_menu_dirs = [
@@ -275,7 +321,13 @@ class AppDetector:
             "spotify": "spotify",
             "edge": "microsoft edge",
             "calc": "calculator",
-            "explorer": "file explorer"
+            "explorer": "file explorer",
+            "wa": "whatsapp",
+            "whats app": "whatsapp",
+            "telegram": "telegram desktop" if "telegram desktop" in apps else "telegram",
+            "tg": "telegram",
+            "teams": "microsoft teams",
+            "ms teams": "microsoft teams",
         }
         if clean_q in aliases:
             target = aliases[clean_q]
@@ -292,6 +344,28 @@ class AppDetector:
                 return info
 
         return None
+
+    @classmethod
+    def get_installed_messaging_apps(cls, force_refresh: bool = False) -> Dict[str, AppInfo]:
+        """Return installed/discovered messaging applications (excluding bare web-login-only fallbacks)."""
+        apps = cls.get_installed_apps(force_refresh=force_refresh)
+        messaging: Dict[str, AppInfo] = {}
+        canonical_patterns = {
+            "whatsapp": ("whatsapp",),
+            "telegram": ("telegram desktop", "telegram"),
+            "teams": ("microsoft teams", "ms-teams", "teams"),
+            "phone_link": ("phone link", "yourphone"),
+            "slack": ("slack",),
+            "discord": ("discord",),
+            "signal": ("signal",),
+        }
+        for canonical, keys in canonical_patterns.items():
+            for k in keys:
+                info = apps.get(k)
+                if info and info.source != "android":
+                    messaging[canonical] = info
+                    break
+        return messaging
 
 # Well-known web services for automatic browser fallback when desktop app is not installed
 WEB_APP_URLS = {
@@ -324,12 +398,27 @@ WEB_APP_URLS = {
 def focus_existing_app(app_name: str, executable_or_path: Optional[str] = None) -> bool:
     """
     Attempts to bring an existing running application window to the foreground.
-    Prioritizes WScript.Shell AppActivate by window title or process ID.
+    Fast-checks running process names first to avoid unnecessary COM dispatch overhead (~1-4s) when not running.
     Returns True if an existing window was successfully focused, False if a fresh launch is needed.
     """
     clean_target = (Path(executable_or_path).stem if executable_or_path else app_name).lower().strip()
+    target_stem = clean_target.replace(".exe", "")
 
-    # 1. Quick AppActivate attempt with application title / name
+    # 1. Fast O(N) process name scan (~15ms, avoids expensive 'exe' handle queries & COM init on cold launches)
+    matching_pids: List[int] = []
+    try:
+        for proc in psutil.process_iter(['pid', 'name']):
+            pname = (proc.info.get('name') or '').lower()
+            pstem = pname[:-4] if pname.endswith(".exe") else pname
+            if target_stem and (pstem == target_stem or pname == f"{target_stem}.exe"):
+                matching_pids.append(proc.info['pid'])
+    except Exception:
+        pass
+
+    if not matching_pids:
+        return False
+
+    # 2. Activate matching running window via WScript.Shell AppActivate only when process exists
     try:
         import win32com.client
         shell = win32com.client.Dispatch("WScript.Shell")
@@ -341,24 +430,12 @@ def focus_existing_app(app_name: str, executable_or_path: Optional[str] = None) 
             if stem.lower() != app_name.lower() and shell.AppActivate(stem):
                 logger.info(f"Existing window for executable '{stem}' brought to foreground.")
                 return True
+        for pid in matching_pids:
+            if shell.AppActivate(pid):
+                logger.info(f"Existing process PID {pid} ({target_stem}) brought to foreground.")
+                return True
     except Exception as ex:
-        logger.debug(f"Title-based AppActivate check failed: {ex}")
-
-    # 2. Check active running processes and activate via PID
-    try:
-        import psutil
-        import win32com.client
-        shell = win32com.client.Dispatch("WScript.Shell")
-        target_stem = clean_target.replace(".exe", "")
-        for proc in psutil.process_iter(['pid', 'name', 'exe']):
-            pname = (proc.info.get('name') or '').lower()
-            if target_stem and (pname == f"{target_stem}.exe" or pname == target_stem):
-                pid = proc.info['pid']
-                if shell.AppActivate(pid):
-                    logger.info(f"Existing process PID {pid} ({pname}) brought to foreground.")
-                    return True
-    except Exception as ex:
-        logger.debug(f"PID-based AppActivate failed: {ex}")
+        logger.debug(f"AppActivate check failed: {ex}")
 
     return False
 

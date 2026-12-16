@@ -1,10 +1,12 @@
 """Central tool registry for DADUS.
 Manages tool discovery, schema generation, permission enforcement, and execution.
 """
+from dataclasses import dataclass
 from typing import Dict, Any, Optional, List, Type, Tuple, Iterable
 import hashlib
 import logging
 import json
+import re
 import threading
 import time
 from pydantic import ValidationError
@@ -15,6 +17,41 @@ from app.database.database import get_db_context
 from app.database.models import AuditLog, ExecutionIdempotencyRecord
 
 logger = logging.getLogger("DADUS.ToolRegistry")
+
+_CONFIRM_PREVIEW_SPEC: Dict[str, Tuple[Tuple[str, Any], ...]] = {
+    "send_email": (("to", ""), ("cc", ""), ("bcc", ""), ("subject", ""), ("body", ""), ("thread_id", "")),
+    "message_contact": (("app_name", "WhatsApp"), ("contact_name", ""), ("message_text", "")),
+    "app_interact": (("app_name", ""), ("action", ""), ("target", ""), ("payload", "")),
+    "create_document": (("filename", ""), ("directory", "documents"), ("overwrite", False)),
+}
+_CONFIRM_PREVIEW_KEYS: Dict[str, Dict[str, str]] = {
+    "message_contact": {"app_name": "app", "contact_name": "to", "message_text": "message"},
+}
+_SIMPLE_CONFIRM_SPECS: Dict[str, Tuple[str, str, str]] = {
+    "delete_file_or_folder": ("path", "the specified target", "Boss, this will permanently delete '{val}'. Should I continue?"),
+    "delete_contact": ("contact_name_or_id", "that contact", "Boss, this will permanently delete contact '{val}'. Should I continue?"),
+    "delete_task": ("task_id_or_title", "that task", "Boss, this will delete task '{val}'. Should I continue?"),
+    "delete_reminder": ("reminder_id_or_title", "that reminder", "Boss, this will delete reminder '{val}'. Should I continue?"),
+}
+
+
+@dataclass
+class _ExecCtx:
+    """Internal per-call pipeline state flowing through ToolRegistry.execute_tool stages."""
+    name: str
+    arguments: Dict[str, Any]
+    user_input: str
+    bypass_confirmation: bool
+    session_id: str
+    device_id: Optional[str]
+    idempotency_key: Optional[str]
+    confirmation_id: Optional[str]
+    session_context: Optional[Dict[str, Any]]
+    tool: Optional[BaseTool] = None
+    level: Optional[PermissionLevel] = None
+    block_reason: Optional[str] = None
+    confirm_prompt: Optional[str] = None
+
 
 class ToolRegistry:
     """Registry holding all registered tools and enforcing execution rules."""
@@ -125,211 +162,165 @@ class ToolRegistry:
         device_id: Optional[str] = None,
         idempotency_key: Optional[str] = None,
         confirmation_id: Optional[str] = None,
+        session_context: Optional[Dict[str, Any]] = None,
     ) -> ToolResult:
-        """
-        Validate permissions and execute a tool safely.
-        Never executes restricted actions; routes confirmation-required actions
-        through the confirmation manager.
-        """
-        tool = self.get_tool(name)
+        """Central mandatory security and execution gateway for all registered DADUS tools."""
+        ctx = _ExecCtx(name, arguments, user_input, bypass_confirmation, session_id, device_id, idempotency_key, confirmation_id, session_context)
+        if err := self._enforce_pre_execution_guards(ctx):
+            return err
+        if early := self._resolve_pre_confirmation_targets(ctx):
+            return early
+        if ctx.level == PermissionLevel.CONFIRMATION_REQUIRED and not ctx.bypass_confirmation:
+            return self._gate_confirmation(ctx)
+        validated_args, val_err = self._validate_schema_arguments(ctx)
+        if val_err is not None or validated_args is None:
+            return val_err  # type: ignore[return-value]
+        return self._execute_validated_tool(ctx, validated_args)
+
+    def _enforce_pre_execution_guards(self, ctx: _ExecCtx) -> Optional[ToolResult]:
+        """Stage 1: Existence, financial safety, device RBAC, lock screen, and SecurityInspector."""
+        tool = self.get_tool(ctx.name)
         if not tool:
-            err_msg = f"Unknown tool: '{name}'"
-            self._log_audit(user_input, name, arguments, "SAFE", "FAILED", err_msg)
-            return ToolResult(
-                tool_name=name,
-                success=False,
-                message=f"Boss, I don't know how to execute '{name}'.",
-                error=err_msg
-            )
+            err_msg = f"Unknown tool: '{ctx.name}'"
+            self._log_audit(ctx.user_input, ctx.name, ctx.arguments, "SAFE", "FAILED", err_msg)
+            return ToolResult(tool_name=ctx.name, success=False, message=f"Boss, I don't know how to execute '{ctx.name}'.", error=err_msg)
+        ctx.tool = tool
 
-        # -1. Permanent Financial-Action Policy (overrides LLM, planner, MCP, and device roles)
         from app.security.financial_guard import inspect_tool_call_financial_policy, record_financial_block
-        is_fin_blocked, fin_reason = inspect_tool_call_financial_policy(name, arguments, user_input)
-        if is_fin_blocked:
-            record_financial_block(f"tool_registry:{name}", f"{user_input} | args={arguments}")
-            return ToolResult(
-                tool_name=name,
-                success=False,
-                execution_status=ExecutionStatus.BLOCKED,
-                message=fin_reason or "Boss, financial transactions are permanently blocked.",
-                error="FINANCIAL_ACTION_PROHIBITED"
-            )
+        is_fin, fin_reason = inspect_tool_call_financial_policy(ctx.name, ctx.arguments, ctx.user_input)
+        if is_fin:
+            record_financial_block(f"tool_registry:{ctx.name}", f"{ctx.user_input} | args={ctx.arguments}")
+            return ToolResult(tool_name=ctx.name, success=False, execution_status=ExecutionStatus.BLOCKED, message=fin_reason or "Boss, financial transactions are permanently blocked.", error="FINANCIAL_ACTION_PROHIBITED")
 
-        # 0. Device Identity, Revocation & Capability Enforcement
         from app.devices.device_manager import device_manager
-        if not device_manager.can_device_execute_tool(device_id, name):
-            dev_reason = f"Device '{device_id}' is unknown, revoked, expired, or lacks capability/role for '{name}'."
-            logger.warning(f"Tool execution BLOCKED by device security: {name} (device={device_id})")
-            self._log_audit(user_input, name, arguments, tool.permission_level.value, "BLOCKED", dev_reason, device_id=device_id)
-            return ToolResult(
-                tool_name=name,
-                success=False,
-                execution_status=ExecutionStatus.BLOCKED,
-                message=f"Boss, device '{device_id}' is not authorized to execute '{name}'.",
-                error="DEVICE_UNAUTHORIZED"
-            )
+        if not device_manager.can_device_execute_tool(ctx.device_id, ctx.name):
+            self._log_audit(ctx.user_input, ctx.name, ctx.arguments, tool.permission_level.value, "BLOCKED", f"Unauthorized device '{ctx.device_id}' for '{ctx.name}'", device_id=ctx.device_id)
+            return ToolResult(tool_name=ctx.name, success=False, execution_status=ExecutionStatus.BLOCKED, message=f"Boss, device '{ctx.device_id}' is not authorized to execute '{ctx.name}'.", error="DEVICE_UNAUTHORIZED")
 
-        # 0b. Central Windows Lock-Screen Restriction (enforced uniformly for ReAct, MCP, Planner, REST, and /api/confirm)
         from app.security.lock_screen import check_lock_screen_restriction
-        lock_refusal = check_lock_screen_restriction(name)
-        if lock_refusal:
-            logger.warning(f"Tool execution BLOCKED by lock-screen restriction: {name} (device={device_id})")
-            self._log_audit(user_input, name, arguments, tool.permission_level.value, "BLOCKED", lock_refusal, device_id=device_id)
-            return ToolResult(
-                tool_name=name,
-                success=False,
-                execution_status=ExecutionStatus.BLOCKED,
-                message=lock_refusal,
-                error="LOCK_SCREEN_RESTRICTED"
-            )
+        if lock_refusal := check_lock_screen_restriction(ctx.name):
+            self._log_audit(ctx.user_input, ctx.name, ctx.arguments, tool.permission_level.value, "BLOCKED", lock_refusal, device_id=ctx.device_id)
+            return ToolResult(tool_name=ctx.name, success=False, execution_status=ExecutionStatus.BLOCKED, message=lock_refusal, error="LOCK_SCREEN_RESTRICTED")
 
-        # 1. Security & Permission Evaluation
-        effective_level, block_reason = SecurityInspector.evaluate_tool_permission(
-            tool_name=name,
-            base_level=tool.permission_level,
-            arguments=arguments,
-            user_input=user_input,
-        )
+        ctx.level, ctx.block_reason = SecurityInspector.evaluate_tool_permission(tool_name=ctx.name, base_level=tool.permission_level, arguments=ctx.arguments, user_input=ctx.user_input)
+        if ctx.level == PermissionLevel.RESTRICTED:
+            self._log_audit(ctx.user_input, ctx.name, ctx.arguments, ctx.level.value, "BLOCKED", ctx.block_reason, device_id=ctx.device_id)
+            return ToolResult(tool_name=ctx.name, success=False, execution_status=ExecutionStatus.BLOCKED, message=ctx.block_reason or "Boss, this operation is restricted for security reasons.", error="RESTRICTED_OPERATION")
+        return None
 
-        if effective_level == PermissionLevel.RESTRICTED:
-            logger.warning(f"Tool execution BLOCKED by security: {name} (reason: {block_reason})")
-            self._log_audit(user_input, name, arguments, effective_level.value, "BLOCKED", block_reason, device_id=device_id)
-            return ToolResult(
-                tool_name=name,
-                success=False,
-                execution_status=ExecutionStatus.BLOCKED,
-                message=block_reason or "Boss, this operation is restricted for security reasons.",
-                error="RESTRICTED_OPERATION"
-            )
-
-        # 2. Pre-confirmation disambiguation and exact target resolution for destructive targets
-        confirm_prompt_override: Optional[str] = None
-        if name == "delete_contact" and not bypass_confirmation and effective_level == PermissionLevel.CONFIRMATION_REQUIRED:
-            q_contact = str(arguments.get("contact_name_or_id") or "").strip()
+    def _resolve_pre_confirmation_targets(self, ctx: _ExecCtx) -> Optional[ToolResult]:
+        """Stage 2: Pre-confirmation disambiguation and target normalization."""
+        need_confirm = not ctx.bypass_confirmation and ctx.level == PermissionLevel.CONFIRMATION_REQUIRED
+        if ctx.name == "delete_contact" and need_confirm:
+            q_contact = str(ctx.arguments.get("contact_name_or_id") or "").strip()
             if q_contact and not q_contact.isdigit():
                 from app.tools.contacts import find_matching_contacts
                 matches = find_matching_contacts(q_contact)
-                exact = [m for m in matches if m.name.strip().lower() == q_contact.lower()]
-                pool = exact or matches
+                pool = [m for m in matches if m.name.strip().lower() == q_contact.lower()] or matches
                 if len(pool) > 1:
                     opts = [f"{m.id}: {m.name} ({m.phone or m.email or 'no details'})" for m in pool[:6]]
-                    return ToolResult(
-                        tool_name=name,
-                        success=False,
-                        execution_status=ExecutionStatus.ACCEPTED,
-                        message=f"Boss, multiple contacts match '{q_contact}'. Which one should I delete? {', '.join(opts)}",
-                        needs_clarification=True,
-                        clarification_type="contact_delete_choice",
-                        options=opts,
-                    )
+                    return ToolResult(tool_name=ctx.name, success=False, execution_status=ExecutionStatus.ACCEPTED, message=f"Boss, multiple contacts match '{q_contact}'. Which one should I delete? {', '.join(opts)}", needs_clarification=True, clarification_type="contact_delete_choice", options=opts)
 
-        if name in ("delete_task", "delete_reminder") and not bypass_confirmation and effective_level == PermissionLevel.CONFIRMATION_REQUIRED:
-            resolved_args, early_result, confirm_prompt_override = self._resolve_deletable_record(name, arguments, user_input, device_id)
-            if early_result is not None:
-                return early_result
+        if ctx.name in ("delete_task", "delete_reminder") and need_confirm:
+            resolved_args, early_res, ctx.confirm_prompt = self._resolve_deletable_record(ctx.name, ctx.arguments, ctx.user_input, ctx.device_id)
+            if early_res is not None:
+                return early_res
             if resolved_args is not None:
-                arguments = resolved_args
+                ctx.arguments = resolved_args
 
-        # 2b. Confirmation Required check
-        if effective_level == PermissionLevel.CONFIRMATION_REQUIRED and not bypass_confirmation:
-            prompt = confirm_prompt_override or (
-                block_reason if name == "cancel_alarm" and block_reason else self._build_confirmation_prompt(name, arguments)
-            )
-            pending_action = confirmation_manager.request_confirmation(
-                tool_name=name,
-                arguments=arguments,
-                prompt_message=prompt,
-                session_id=session_id,
-                device_id=device_id,
-                idempotency_key=idempotency_key,
-            )
-            self._log_audit(
-                user_input, name, arguments, effective_level.value,
-                "CONFIRMATION_REQUIRED", f"Pending ID: {pending_action.id}", device_id=device_id
-            )
-            extra_data = None
-            if name == "send_email":
-                extra_data = {
-                    "preview": {
-                        "to": arguments.get("to", ""),
-                        "cc": arguments.get("cc") or "",
-                        "bcc": arguments.get("bcc") or "",
-                        "subject": arguments.get("subject", ""),
-                        "body": arguments.get("body", ""),
-                        "thread_id": arguments.get("thread_id") or "",
-                    }
-                }
-            return ToolResult(
-                tool_name=name,
-                success=False,
-                execution_status=ExecutionStatus.REQUIRES_CONFIRMATION,
-                message=prompt,
-                data=extra_data,
-                confirmation_required=True,
-                confirmation_id=pending_action.id
-            )
+        if ctx.name == "create_document" and need_confirm:
+            from app.tools.files import CreateDocumentTool
+            tpath, _, _ = CreateDocumentTool.resolve_target_path(str(ctx.arguments.get("filename") or "Summary_Document"), ctx.arguments.get("directory"), ctx.arguments.get("format"))
+            ctx.arguments = {**ctx.arguments, "overwrite": True}
+            if tpath:
+                ctx.confirm_prompt = f"Boss, '{tpath}' already exists. Should I overwrite it with the new document?"
 
-        # 3. Validate Arguments against Pydantic Schema
+        if ctx.name == "find_contact" and not ctx.arguments.get("app_name"):
+            from app.platform.drivers.broker import app_capability_broker
+            inferred, _ = app_capability_broker.infer_explicit_app_from_text(ctx.user_input)
+            if not inferred and ctx.session_context and isinstance(ctx.session_context.get("active_messaging_app"), str):
+                inferred = ctx.session_context["active_messaging_app"]
+            if inferred:
+                ctx.arguments = {**ctx.arguments, "app_name": inferred}
+
+        if ctx.name == "message_contact" and not ctx.bypass_confirmation:
+            resolved_args, early_res, msg_prompt, force_confirm = self._resolve_message_target(
+                ctx.arguments, user_input=ctx.user_input, session_id=ctx.session_id, device_id=ctx.device_id, session_context=ctx.session_context,
+            )
+            if early_res is not None:
+                return early_res
+            if resolved_args is not None:
+                ctx.arguments = resolved_args
+            if msg_prompt:
+                ctx.confirm_prompt = msg_prompt
+            if force_confirm:
+                ctx.level = PermissionLevel.CONFIRMATION_REQUIRED
+        return None
+
+    def _gate_confirmation(self, ctx: _ExecCtx) -> ToolResult:
+        """Stage 3: Persist pending confirmation and build sanitized preview payload."""
+        prompt = ctx.confirm_prompt or (ctx.block_reason if ctx.name == "cancel_alarm" and ctx.block_reason else self._build_confirmation_prompt(ctx.name, ctx.arguments))
+        pending = confirmation_manager.request_confirmation(
+            tool_name=ctx.name, arguments=ctx.arguments, prompt_message=prompt,
+            session_id=ctx.session_id, device_id=ctx.device_id, idempotency_key=ctx.idempotency_key,
+        )
+        self._log_audit(ctx.user_input, ctx.name, ctx.arguments, ctx.level.value, "CONFIRMATION_REQUIRED", f"Pending ID: {pending.id}", device_id=ctx.device_id)
+        return ToolResult(tool_name=ctx.name, success=False, execution_status=ExecutionStatus.REQUIRES_CONFIRMATION, message=prompt, data=self._build_confirmation_preview(ctx.name, ctx.arguments), confirmation_required=True, confirmation_id=pending.id)
+
+    @staticmethod
+    def _build_confirmation_preview(name: str, arguments: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Build safe UI confirmation preview metadata from declarative field specs."""
+        spec = _CONFIRM_PREVIEW_SPEC.get(name)
+        if not spec:
+            return None
+        rename = _CONFIRM_PREVIEW_KEYS.get(name, {})
+        preview = {
+            rename.get(key, key): (bool(arguments.get(key, default)) if isinstance(default, bool) else (arguments.get(key) or default))
+            for key, default in spec
+        }
+        return {"preview": preview}
+
+    def _validate_schema_arguments(self, ctx: _ExecCtx) -> Tuple[Optional[Dict[str, Any]], Optional[ToolResult]]:
+        """Stage 4: Validate tool inputs against Pydantic schema before idempotency claim."""
         try:
-            validated_args = tool.args_schema(**arguments).model_dump()
+            return ctx.tool.args_schema(**ctx.arguments).model_dump(), None  # type: ignore[union-attr]
         except ValidationError as val_err:
             err_str = str(val_err)
-            logger.error(f"Validation error executing {name}: {err_str}")
-            self._log_audit(user_input, name, arguments, effective_level.value, "FAILED", err_str, device_id=device_id)
-            return ToolResult(
-                tool_name=name,
-                success=False,
-                execution_status=ExecutionStatus.FAILED,
-                message="Boss, the arguments for that command were invalid.",
-                error=err_str
-            )
+            self._log_audit(ctx.user_input, ctx.name, ctx.arguments, ctx.level.value, "FAILED", err_str, device_id=ctx.device_id)
+            return None, ToolResult(tool_name=ctx.name, success=False, execution_status=ExecutionStatus.FAILED, message="Boss, the arguments for that command were invalid.", error=err_str)
 
-        # 3b. Execution idempotency check & atomic claim (only when key/confirmation supplied)
-        effective_idem_key = (idempotency_key or "").strip() or (f"confirm:{confirmation_id}" if confirmation_id else "")
+    def _execute_validated_tool(self, ctx: _ExecCtx, validated_args: Dict[str, Any]) -> ToolResult:
+        """Stage 5: Claim/replay idempotency, invoke tool.execute(), and finalize audit/confirmation state."""
+        eff_idem = (ctx.idempotency_key or "").strip() or (f"confirm:{ctx.confirmation_id}" if ctx.confirmation_id else "")
         idem_rec_id: Optional[str] = None
-        if effective_idem_key:
-            idem_rec_id, replay_or_conflict = self._claim_or_replay_idempotency(
-                idempotency_key=effective_idem_key,
-                session_id=session_id or "default_session",
-                device_id=device_id,
-                tool_name=name,
-                validated_args=validated_args,
-                permission_level=effective_level.value,
-                user_input=user_input,
-                confirmation_id=confirmation_id,
+        if eff_idem:
+            idem_rec_id, replay = self._claim_or_replay_idempotency(
+                idempotency_key=eff_idem, session_id=ctx.session_id or "default_session", device_id=ctx.device_id,
+                tool_name=ctx.name, validated_args=validated_args, permission_level=ctx.level.value,
+                user_input=ctx.user_input, confirmation_id=ctx.confirmation_id,
             )
-            if replay_or_conflict is not None:
-                return replay_or_conflict
+            if replay is not None:
+                return replay
 
-        # 4. Execute tool
         try:
-            result = tool.execute(**validated_args)
+            result = ctx.tool.execute(**validated_args)  # type: ignore[union-attr]
             status_str = result.execution_status.value if getattr(result, "execution_status", None) else ("SUCCESS" if result.success else "FAILED")
             if idem_rec_id:
                 self._finalize_idempotency(idem_rec_id, result)
-            self._log_audit(
-                user_input, name, validated_args, effective_level.value,
-                status_str, result.message or result.error, device_id=device_id
-            )
-            if confirmation_id:
-                confirmation_manager.mark_executed(confirmation_id, success=bool(result.success))
+            self._log_audit(ctx.user_input, ctx.name, validated_args, ctx.level.value, status_str, result.message or result.error, device_id=ctx.device_id)
+            if ctx.confirmation_id:
+                confirmation_manager.mark_executed(ctx.confirmation_id, success=bool(result.success))
             return result
         except Exception as exc:
-            logger.exception(f"Unexpected error executing tool '{name}': {exc}")
-            err_desc = f"{type(exc).__name__}: {str(exc)}"
-            err_result = ToolResult(
-                tool_name=name,
-                success=False,
-                execution_status=ExecutionStatus.FAILED,
-                message=f"Boss, an unexpected error occurred while executing {name}.",
-                error=err_desc
-            )
+            logger.exception(f"Unexpected error executing tool '{ctx.name}': {exc}")
+            err_desc = f"{type(exc).__name__}: {exc}"
+            err_res = ToolResult(tool_name=ctx.name, success=False, execution_status=ExecutionStatus.FAILED, message=f"Boss, an unexpected error occurred while executing {ctx.name}.", error=err_desc)
             if idem_rec_id:
-                self._finalize_idempotency(idem_rec_id, err_result)
-            self._log_audit(user_input, name, validated_args, effective_level.value, "FAILED", err_desc, device_id=device_id)
-            if confirmation_id:
-                confirmation_manager.mark_executed(confirmation_id, success=False)
-            return err_result
+                self._finalize_idempotency(idem_rec_id, err_res)
+            self._log_audit(ctx.user_input, ctx.name, validated_args, ctx.level.value, "FAILED", err_desc, device_id=ctx.device_id)
+            if ctx.confirmation_id:
+                confirmation_manager.mark_executed(ctx.confirmation_id, success=False)
+            return err_res
 
     def _claim_or_replay_idempotency(
         self,
@@ -475,35 +466,140 @@ class ToolRegistry:
 
     def _build_confirmation_prompt(self, tool_name: str, args: Dict[str, Any]) -> str:
         """Create a user-friendly confirmation question with exact target visibility."""
-        if tool_name == "delete_file_or_folder":
-            path = args.get("path", "the specified target")
-            return f"Boss, this will permanently delete '{path}'. Should I continue?"
-        if tool_name == "delete_contact":
-            target = args.get("contact_name_or_id", "that contact")
-            return f"Boss, this will permanently delete contact '{target}'. Should I continue?"
-        if tool_name == "delete_task":
-            target = args.get("task_id_or_title", "that task")
-            return f"Boss, this will delete task '{target}'. Should I continue?"
-        if tool_name == "delete_reminder":
-            target = args.get("reminder_id_or_title", "that reminder")
-            return f"Boss, this will delete reminder '{target}'. Should I continue?"
+        if spec := _SIMPLE_CONFIRM_SPECS.get(tool_name):
+            key, default, tmpl = spec
+            return tmpl.format(val=args.get(key, default))
         if tool_name == "clean_logs":
             return "Boss, this will inspect and clean eligible log files while strictly protecting security audit records. Should I proceed?"
         if tool_name == "send_email":
-            to = args.get("to", "recipient")
-            cc = args.get("cc")
-            bcc = args.get("bcc")
-            subj = args.get("subject", "(no subject)")
-            body = args.get("body", "")
-            cc_line = f"\nCC: {cc}" if cc else ""
-            bcc_line = f"\nBCC: {bcc}" if bcc else ""
-            return (
-                f"Boss, please confirm sending this email:\n"
-                f"To: {to}{cc_line}{bcc_line}\n"
-                f"Subject: {subj}\n\n"
-                f"Body:\n{body}"
-            )
+            cc_line = f"\nCC: {args['cc']}" if args.get("cc") else ""
+            bcc_line = f"\nBCC: {args['bcc']}" if args.get("bcc") else ""
+            return f"Boss, please confirm sending this email:\nTo: {args.get('to', 'recipient')}{cc_line}{bcc_line}\nSubject: {args.get('subject', '(no subject)')}\n\nBody:\n{args.get('body', '')}"
+        if tool_name == "message_contact":
+            return f"Boss, please confirm sending this {args.get('app_name') or 'Messaging App'} message:\nTo: {args.get('contact_name', 'recipient')}\nMessage: {args.get('message_text') or ''}"
+        if tool_name == "app_interact":
+            pay_note = f"\nContent: {args['payload']}" if args.get("payload") else ""
+            return f"Boss, please confirm '{args.get('action', 'interact')}' on {args.get('app_name', 'Application')} ({args.get('target') or 'main window'}).{pay_note}"
         return f"Boss, executing '{tool_name}' requires your confirmation. Should I continue?"
+
+    def _resolve_message_target(
+        self,
+        arguments: Dict[str, Any],
+        *,
+        user_input: str,
+        session_id: Optional[str],
+        device_id: Optional[str],
+        session_context: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[ToolResult], Optional[str], bool]:
+        """Resolve messaging app + in-app recipient BEFORE issuing send confirmation."""
+        c_name = str(arguments.get("contact_name") or "").strip()
+        if not c_name:
+            return None, None, None, False
+
+        msg_text = arguments.get("message_text")
+        from app.platform.drivers.broker import app_capability_broker
+
+        req_app = arguments.get("app_name")
+        explicit_app = bool(arguments.get("explicit_app", False))
+        if not req_app:
+            inferred_app, inferred_exp = app_capability_broker.infer_explicit_app_from_text(user_input)
+            if inferred_app:
+                req_app = inferred_app
+                explicit_app = explicit_app or inferred_exp
+
+        prep = app_capability_broker.prepare_message(
+            contact_name=c_name,
+            message_text=msg_text,
+            app_name=req_app,
+            explicit_app=explicit_app,
+            selected_contact_id=arguments.get("selected_contact_id"),
+            session_context=session_context,
+        )
+        action = prep.get("action")
+        if action == "clarify":
+            if prep.get("app_id"):
+                arguments["app_name"] = prep["app_id"]
+                arguments["explicit_app"] = True
+            return None, ToolResult(
+                tool_name="message_contact",
+                success=False,
+                execution_status=ExecutionStatus.ACCEPTED,
+                message=prep.get("message") or "Boss, please clarify.",
+                data={"app_id": prep.get("app_id"), "explicit_app": bool(prep.get("app_id"))} if prep.get("app_id") else None,
+                needs_clarification=True,
+                clarification_type=prep.get("clarification_type") or "contact_choice",
+                options=prep.get("options") or [],
+            ), None, False
+
+        if action == "error":
+            err = prep.get("error") or "MESSAGE_RESOLUTION_FAILED"
+            status = ExecutionStatus.UNSUPPORTED if "UNSUPPORTED" in err else ExecutionStatus.FAILED
+            self._log_audit(user_input, "message_contact", arguments, "SAFE", status.value, err, device_id=device_id)
+            return None, ToolResult(
+                tool_name="message_contact",
+                success=False,
+                execution_status=status,
+                message=prep.get("message") or "Boss, I couldn't resolve that messaging target.",
+                error=err,
+            ), None, False
+
+        if action == "ready_confirm":
+            cand = prep["candidate"]
+            updated = dict(arguments)
+            updated["app_name"] = prep["app_id"]
+            updated["explicit_app"] = True
+            updated["contact_name"] = cand.display_name
+            updated["selected_contact_id"] = cand.entity_id
+            updated["message_text"] = prep["message_text"]
+            updated["resolved_entity"] = cand.to_dict()
+            if self._is_owner_explicit_direct_send(user_input, updated, device_id):
+                logger.info(f"Owner explicitly ordered direct send via {prep['app_name']} -> '{cand.display_name}'; executing without duplicate prompt.")
+                return updated, None, None, False
+            prompt = (
+                f"Boss, please confirm sending this {prep['app_name']} message:\n"
+                f"App: {prep['app_name']}\n"
+                f"To: {cand.display_name}"
+                + (f" ({cand.secondary})" if cand.secondary else "")
+                + f"\nMessage: {prep['message_text']}"
+            )
+            return updated, None, prompt, True
+
+        return None, None, None, False
+
+    @staticmethod
+    def _is_owner_explicit_direct_send(
+        user_input: str,
+        arguments: Dict[str, Any],
+        device_id: Optional[str],
+    ) -> bool:
+        """True only when an authenticated owner explicitly commands immediate send without review/prepare qualifiers."""
+        if str(arguments.get("send_mode") or "auto").strip().lower() == "draft":
+            return False
+        if device_id is not None:
+            from app.devices.device_manager import device_manager
+            dev = device_manager.get_device(device_id)
+            if not dev or dev.is_revoked or getattr(dev, "role", "companion") != "owner":
+                return False
+
+        low = (user_input or "").strip().lower()
+        if not low:
+            return False
+        review_markers = (
+            "prepare",
+            "draft",
+            "ask me",
+            "ask before",
+            "confirm",
+            "without sending",
+            "don't send",
+            "do not send",
+            "preview",
+            "only check",
+            "wait before",
+        )
+        if any(m in low for m in review_markers):
+            return False
+        return bool(re.search(r"\b(?:send|deliver)\b", low))
 
     def _log_audit(
         self,

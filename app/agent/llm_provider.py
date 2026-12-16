@@ -11,7 +11,6 @@ import urllib.request
 import urllib.error
 from contextlib import contextmanager
 from typing import Optional, Dict, Any, List, Tuple
-from pydantic import BaseModel
 
 from app.config.settings import settings
 from app.database.database import get_db_context
@@ -82,14 +81,6 @@ PROVIDER_PRESETS: Dict[str, Dict[str, Any]] = {
 }
 
 
-class LLMConfig(BaseModel):
-    provider: str = "auto"
-    api_key: Optional[str] = None
-    base_url: str = "https://api.openai.com/v1"
-    model: str = "gpt-4o-mini"
-    temperature: float = 0.2
-
-
 def _mask_key(key: Optional[str]) -> Optional[str]:
     if not key or len(key) < 8:
         return "****" if key else None
@@ -127,6 +118,9 @@ class LLMManager:
         self._ollama_cache_ts: float = 0.0
         self._ollama_models: List[str] = []
         self._tier_local = threading.local()
+        self._cfg_lock = threading.RLock()
+        self._db_cfg_cache: Optional[Dict[str, Any]] = None
+        self._db_cfg_cache_ts: float = 0.0
 
     @contextmanager
     def complexity_tier(self, tier: str = "standard"):
@@ -158,19 +152,28 @@ class LLMManager:
         return False, []
 
     def _load_db_config(self) -> Optional[Dict[str, Any]]:
+        now = time.time()
+        with self._cfg_lock:
+            if (now - self._db_cfg_cache_ts) < 15.0:
+                return dict(self._db_cfg_cache) if self._db_cfg_cache is not None else None
         try:
             with get_db_context() as db:
                 rec = db.query(SystemSetting).filter(SystemSetting.key == LLM_CONFIG_SETTING_KEY).first()
+                loaded = None
                 if rec and rec.value_json:
                     data = json.loads(rec.value_json)
                     if data.get("api_key"):
                         data["api_key"] = decrypt_secret(data["api_key"])
-                    return data
+                    loaded = data
+                with self._cfg_lock:
+                    self._db_cfg_cache = dict(loaded) if loaded is not None else None
+                    self._db_cfg_cache_ts = now
+                return loaded
         except Exception as ex:
             logger.debug(f"Could not load persisted LLM config: {ex}")
         return None
 
-    def get_config(self, include_secret: bool = False) -> Dict[str, Any]:
+    def get_config(self, include_secret: bool = False, include_ollama: bool = True) -> Dict[str, Any]:
         """Returns active LLM configuration, prioritizing DB-saved UI config over .env defaults."""
         db_cfg = self._load_db_config()
 
@@ -197,7 +200,7 @@ class LLMManager:
             model = settings.LLM_MODEL
             temperature = settings.LLM_TEMPERATURE
 
-        ollama_running, ollama_models = self.probe_ollama()
+        ollama_running, ollama_models = self.probe_ollama() if include_ollama else (False, [])
 
         return {
             "provider": provider,
@@ -254,11 +257,19 @@ class LLMManager:
                     is_encrypted=bool(encrypted_key)
                 ))
 
-        # Sync live settings in-memory
-        settings.OPENAI_API_KEY = resolved_key
-        settings.OPENAI_BASE_URL = resolved_url
-        settings.LLM_MODEL = resolved_model
-        settings.LLM_TEMPERATURE = temperature
+        with self._cfg_lock:
+            settings.OPENAI_API_KEY = resolved_key
+            settings.OPENAI_BASE_URL = resolved_url
+            settings.LLM_MODEL = resolved_model
+            settings.LLM_TEMPERATURE = temperature
+            self._db_cfg_cache = {
+                "provider": provider,
+                "api_key": resolved_key,
+                "base_url": resolved_url,
+                "model": resolved_model,
+                "temperature": temperature,
+            }
+            self._db_cfg_cache_ts = time.time()
 
         logger.info(f"Updated active LLM config: provider={provider}, model={resolved_model}")
         return self.get_config(include_secret=False)
@@ -268,7 +279,7 @@ class LLMManager:
         Determines whether an LLM backend (Cloud BYOK or Local Ollama) is ready to serve requests.
         Selects fast/standard/complex tier model where configured without breaking existing defaults.
         """
-        cfg = self.get_config(include_secret=True)
+        cfg = self.get_config(include_secret=True, include_ollama=False)
         provider = cfg["provider"]
         raw_tier = complexity or getattr(self._tier_local, "tier", None) or "standard"
         tier = raw_tier.lower()

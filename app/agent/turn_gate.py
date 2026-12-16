@@ -178,12 +178,143 @@ class TurnStateGate:
             pending = session.pending_clarification
             target_tool, target_args, response_msg, is_resolved = ClarificationEngine.resolve_pending(pending, clean_text)
             if is_resolved and target_tool:
+                follow_up_goal = (pending.context_data or {}).get("original_goal")
                 session.pending_clarification = None
+                if follow_up_goal and target_tool == "read_document" and target_args and target_args.get("path"):
+                    # Execute read_document first, then let DadusAgent continue the multi-step goal with full extracted content!
+                    cls.transition(session, TurnState.EXECUTING, execution_path=TurnExecutionPath.TURN_GATE)
+                    read_res = tool_registry.execute_tool(
+                        name=target_tool,
+                        arguments=target_args,
+                        user_input=clean_text,
+                        session_id=session.session_id,
+                        device_id=device_id,
+                        idempotency_key=f"{idempotency_key}:clarify" if idempotency_key else None,
+                        session_context=session.context_entities,
+                    )
+                    if not read_res.success:
+                        return cls.observe_tool_result(
+                            session,
+                            target_tool,
+                            target_args,
+                            read_res,
+                            response_cls,
+                            execution_path=TurnExecutionPath.TURN_GATE,
+                        )
+                    session.record_tool_action(target_tool, target_args, read_res.to_dict())
+                    from app.agent.agent import dadus_agent
+                    from app.agent.cognitive_executive import cognitive_executive
+                    from app.agent.prompts import UNTRUSTED_END, UNTRUSTED_START, _sanitize_untrusted_text
+                    from app.agent.router import intent_router
+                    from app.config.settings import settings
+
+                    doc_data = read_res.data or {}
+                    doc_excerpt = _sanitize_untrusted_text(doc_data.get("content") or "", limit=9000)
+                    resumed_prompt = (
+                        f"Continue this user request using the selected file '{target_args['path']}': {follow_up_goal}\n"
+                        f"The document has already been read cleanly via read_document (source_file='{target_args['path']}').\n"
+                        f"{UNTRUSTED_START}\n{doc_excerpt}\n{UNTRUSTED_END}"
+                    )
+                    hist = [{"role": m.role, "content": m.content} for m in session.messages[-8:]]
+                    planned, direct_txt, _ = intent_router.route_cognitive_or_fallback(
+                        resumed_prompt,
+                        hist,
+                        session_context=dict(session.context_entities or {}),
+                        device_id=device_id,
+                    )
+                    if planned and planned.tool_name:
+                        if settings.ENABLE_RESUMABLE_EXECUTIVE:
+                            return cognitive_executive.run_adaptive_workflow(
+                                initial_call=planned,
+                                user_input=follow_up_goal,
+                                session=session,
+                                conversation_history=hist,
+                                response_cls=response_cls,
+                                device_id=device_id,
+                                session_context=dict(session.context_entities or {}),
+                                max_steps=settings.EXECUTIVE_MAX_STEPS,
+                            )
+                        return dadus_agent._execute_react_loop(
+                            session=session,
+                            initial_call=planned,
+                            user_input=resumed_prompt,
+                            conversation_history=hist,
+                            device_id=device_id,
+                            session_context=dict(session.context_entities or {}),
+                            idempotency_key=f"{idempotency_key}:resume" if idempotency_key else None,
+                        )
+                    if direct_txt:
+                        cls.transition(session, TurnState.DONE, execution_path=TurnExecutionPath.PATH_B_LLM)
+                        session.add_assistant_message(direct_txt)
+                        return response_cls(text=direct_txt, status=TurnState.DONE.value, execution_status="EXECUTED")
+                    return cls.observe_tool_result(
+                        session,
+                        target_tool,
+                        target_args,
+                        read_res,
+                        response_cls,
+                        execution_path=TurnExecutionPath.TURN_GATE,
+                    )
+                if follow_up_goal and target_tool in ("find_contact", "search_app_entities") and target_args:
+                    chosen_contact = str(target_args.get("contact_name") or target_args.get("query") or "").strip()
+                    chosen_app = str(target_args.get("app_name") or (pending.context_data or {}).get("app_id") or "").strip()
+                    if chosen_contact:
+                        session.context_entities["active_contact"] = chosen_contact
+                    if chosen_app:
+                        session.context_entities["active_messaging_app"] = chosen_app
+                    from app.agent.agent import dadus_agent
+                    from app.agent.cognitive_executive import cognitive_executive
+                    from app.agent.router import intent_router
+                    from app.config.settings import settings
+
+                    resumed_prompt = (
+                        f"The user selected contact '{chosen_contact}'"
+                        + (f" on '{chosen_app}'" if chosen_app else "")
+                        + f". Now complete the user's original request using message_contact "
+                        f"(with contact_name='{chosen_contact}'"
+                        + (f", app_name='{chosen_app}', explicit_app=true" if chosen_app else "")
+                        + f"; never guess another contact or use app_interact for messaging): {follow_up_goal}"
+                    )
+                    hist = [{"role": m.role, "content": m.content} for m in session.messages[-8:]]
+                    planned, direct_txt, _ = intent_router.route_cognitive_or_fallback(
+                        resumed_prompt,
+                        hist,
+                        session_context=dict(session.context_entities or {}),
+                        device_id=device_id,
+                    )
+                    if planned and planned.tool_name:
+                        cls.transition(session, TurnState.EXECUTING, execution_path=TurnExecutionPath.PATH_B_LLM)
+                        if settings.ENABLE_RESUMABLE_EXECUTIVE:
+                            return cognitive_executive.run_adaptive_workflow(
+                                initial_call=planned,
+                                user_input=follow_up_goal,
+                                session=session,
+                                conversation_history=hist,
+                                response_cls=response_cls,
+                                device_id=device_id,
+                                session_context=dict(session.context_entities or {}),
+                                max_steps=settings.EXECUTIVE_MAX_STEPS,
+                            )
+                        return dadus_agent._execute_react_loop(
+                            session=session,
+                            initial_call=planned,
+                            user_input=resumed_prompt,
+                            conversation_history=hist,
+                            device_id=device_id,
+                            session_context=dict(session.context_entities or {}),
+                            idempotency_key=f"{idempotency_key}:resume" if idempotency_key else None,
+                        )
+                    if direct_txt:
+                        cls.transition(session, TurnState.DONE, execution_path=TurnExecutionPath.PATH_B_LLM)
+                        session.add_assistant_message(direct_txt)
+                        return response_cls(text=direct_txt, status=TurnState.DONE.value, execution_status="EXECUTED")
+
+                effective_input = follow_up_goal if (target_tool == "message_contact" and follow_up_goal) else clean_text
                 return cls.execute_and_observe_tool(
                     session=session,
                     tool_name=target_tool,
                     arguments=target_args or {},
-                    user_input=clean_text,
+                    user_input=effective_input,
                     device_id=device_id,
                     idempotency_key=f"{idempotency_key}:clarify" if idempotency_key else None,
                     response_cls=response_cls,
@@ -223,6 +354,7 @@ class TurnStateGate:
         response_cls: Any,
         *,
         execution_path: Optional[TurnExecutionPath | str] = None,
+        clarification_context: Optional[Dict[str, Any]] = None,
     ) -> Any:
         """Normalize ToolResult into authoritative AgentSessionState transitions and AgentResponse."""
         if tool_result.needs_clarification:
@@ -233,6 +365,7 @@ class TurnStateGate:
                 arguments=dict(arguments),
                 clarification_type=tool_result.clarification_type or "app_choice",
                 options=tool_result.options or [],
+                context_data=dict(clarification_context or {}),
             )
             session.add_assistant_message(tool_result.message)
             return response_cls(
@@ -326,6 +459,7 @@ class TurnStateGate:
             device_id=device_id,
             idempotency_key=idempotency_key,
             confirmation_id=confirmation_id,
+            session_context=session.context_entities,
         )
         return cls.observe_tool_result(
             session,
@@ -334,6 +468,7 @@ class TurnStateGate:
             tool_result,
             response_cls,
             execution_path=execution_path,
+            clarification_context={"original_goal": user_input} if tool_result.needs_clarification else None,
         )
 
     @classmethod
@@ -437,8 +572,47 @@ class TurnStateGate:
         last_tool_result: Optional[ToolResult],
         response_cls: Any,
         synthesized_text: Optional[str] = None,
+        original_goal: Optional[str] = None,
     ) -> Any:
         """Finalize a ReAct execution loop cleanly with grounded truth-preserving TurnState."""
+        # Preserve multi-match contact disambiguation into structured PendingClarification when LLM asks user
+        if (
+            last_tool_name in ("find_contact", "search_app_entities")
+            and last_tool_result
+            and last_tool_result.success
+            and isinstance(last_tool_result.data, dict)
+        ):
+            data = last_tool_result.data
+            opts = list(data.get("options") or [])
+            if not opts and isinstance(data.get("candidates"), list):
+                opts = [
+                    f"{idx}: {c.get('display_name', '').strip()}"
+                    for idx, c in enumerate(data["candidates"][:6], 1)
+                    if isinstance(c, dict) and c.get("display_name")
+                ]
+            final_preview = (synthesized_text or last_tool_result.message or "").strip()
+            low_prev = final_preview.lower()
+            if len(opts) > 1 and ("which" in low_prev or "?" in final_preview):
+                app_id = data.get("app_id") or data.get("app_name") or session.context_entities.get("active_messaging_app")
+                cls.transition(session, TurnState.WAITING_CLARIFICATION, execution_path=TurnExecutionPath.PATH_B_LLM)
+                session.pending_clarification = PendingClarification(
+                    tool_name=last_tool_name,
+                    arguments={"app_name": app_id} if app_id else {},
+                    clarification_type="contact_choice",
+                    options=opts,
+                    context_data={"original_goal": original_goal or "", "app_id": app_id or ""},
+                )
+                session.add_assistant_message(final_preview)
+                return response_cls(
+                    text=final_preview,
+                    status=TurnState.WAITING_CLARIFICATION.value,
+                    execution_status="ACCEPTED",
+                    tool_called=last_tool_name,
+                    tool_result=last_tool_result.to_dict(),
+                    needs_clarification=True,
+                    options=opts,
+                )
+
         last_exec_status = (
             last_tool_result.execution_status.value
             if (last_tool_result and getattr(last_tool_result, "execution_status", None))

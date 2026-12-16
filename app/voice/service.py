@@ -164,6 +164,12 @@ class VoiceAgentService:
         last_lone_greeting_time: float = 0.0
 
         while self._running:
+            from app.security.permissions import permission_manager
+            if not permission_manager.is_permitted("microphone_wakeword"):
+                self._set_state(VoiceState.IDLE_WAKE_MONITORING, "Wake-word microphone monitoring disabled")
+                time.sleep(1.0)
+                continue
+
             detected = False
             inline_command = ""
             try:
@@ -173,6 +179,8 @@ class VoiceAgentService:
                     recognizer.adjust_for_ambient_noise(source, duration=0.3)
 
                     while self._running:
+                        if not permission_manager.is_permitted("microphone_wakeword"):
+                            break
                         # 1. Acoustic Feedback Suppression: Do not capture while assistant is speaking
                         if is_speech_active():
                             time.sleep(0.15)

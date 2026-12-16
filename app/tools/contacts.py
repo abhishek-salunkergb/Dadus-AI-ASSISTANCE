@@ -4,7 +4,7 @@ import re
 import urllib.parse
 import webbrowser
 import logging
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 from app.tools.base import BaseTool, ToolResult, ExecutionStatus
@@ -77,22 +77,78 @@ def find_matching_contacts(query: str) -> List[ContactDTO]:
 # ==========================================
 class FindContactInput(BaseModel):
     contact_name: str = Field(description="Name or partial name of the contact to find, e.g. 'Priya', 'Rahul'")
+    app_name: Optional[str] = Field(
+        default=None,
+        description="Optional messaging app to search live contacts inside (e.g. 'whatsapp', 'telegram')",
+    )
 
 class FindContactTool(BaseTool):
     name = "find_contact"
-    description = "Searches your address book and retrieves contact details (phone, email, notes) without placing a call."
+    description = (
+        "Searches contacts inside the requested or active messaging app (e.g. WhatsApp Desktop) "
+        "as well as your DADUS address book without placing a call or sending a message."
+    )
     permission_level = PermissionLevel.SAFE
     args_schema = FindContactInput
 
-    def execute(self, contact_name: str) -> ToolResult:
-        logger.info(f"Executing find_contact for '{contact_name}'")
+    def execute(self, contact_name: str, app_name: Optional[str] = None) -> ToolResult:
+        logger.info(f"Executing find_contact for '{contact_name}' (app={app_name or 'auto'})")
         matches = find_matching_contacts(contact_name)
+
+        # Prefer / fall back to live in-app contact discovery (e.g. WhatsApp Desktop)
+        live_app_id = app_name
+        if not live_app_id and not matches and not os.environ.get("PYTEST_CURRENT_TEST"):
+            from app.platform.uia_windows import uia_client
+            if uia_client._can_touch_desktop():
+                live_app_id = "whatsapp"
+
+        if live_app_id:
+            from app.platform.drivers.broker import app_capability_broker
+            from app.platform.uia_windows import uia_client
+
+            norm_app = app_capability_broker._normalize_app_id(live_app_id)
+            driver = app_capability_broker.get_driver(norm_app)
+            if uia_client._can_touch_desktop() or norm_app in app_capability_broker._specialized:
+                health = driver.probe(launch_if_needed=bool(app_name))
+                if health.running and health.authenticated:
+                    cands, s_err = driver.search_entities(contact_name, kind="contact", limit=6)
+                    if cands:
+                        opts = [c.format_option(i + 1) for i, c in enumerate(cands)]
+                        msg = (
+                            f"Found {len(cands)} contact(s) matching '{contact_name}' in {driver.display_name}:\n"
+                            + "\n".join(opts)
+                            + (
+                                "\nSTOP: Multiple people matched — ask the user which one they mean before calling message_contact. "
+                                "NEVER guess or pick one of the candidates yourself."
+                                if len(cands) > 1 else ""
+                            )
+                        )
+                        return ToolResult(
+                            tool_name=self.name,
+                            success=True,
+                            execution_status=ExecutionStatus.VERIFIED,
+                            message=msg,
+                            data={
+                                "app_id": driver.app_id,
+                                "app_name": driver.display_name,
+                                "matches": [c.to_dict() for c in cands],
+                                "options": opts,
+                            },
+                        )
+                    if s_err and not matches:
+                        return ToolResult(
+                            tool_name=self.name,
+                            success=False,
+                            execution_status=ExecutionStatus.FAILED,
+                            message=s_err,
+                            error="APP_CONTACT_SEARCH_FAILED",
+                        )
 
         if not matches:
             return ToolResult(
                 tool_name=self.name,
                 success=False,
-                message=f"Boss, I couldn't find '{contact_name}' in your contacts. Would you like me to add them?",
+                message=f"Boss, I couldn't find '{contact_name}' in your contacts or active messaging apps.",
                 error="CONTACT_NOT_FOUND"
             )
 
@@ -219,23 +275,84 @@ class CallContactTool(BaseTool):
 # ==========================================
 class MessageContactInput(BaseModel):
     contact_name: str = Field(description="Name of the contact to message, e.g. 'Abhishek', 'Rahul'")
-    message_text: Optional[str] = Field(default=None, description="Optional text message to send")
+    message_text: Optional[str] = Field(default=None, description="Optional text message to compose and send")
+    app_name: Optional[str] = Field(default=None, description="Target messaging application (e.g. 'whatsapp', 'telegram', 'teams', 'android_sms')")
+    explicit_app: bool = Field(default=False, description="True if the user explicitly requested this application; never substitute another app")
+    selected_contact_id: Optional[str] = Field(default=None, description="Disambiguated entity ID chosen during clarification")
+    send_mode: str = Field(default="auto", description="'auto' (verified driver send after confirmation, draft fallback if UIA unavailable) or 'draft'")
+    resolved_entity: Optional[Dict[str, Any]] = Field(default=None, description="Pre-resolved contact entity payload from broker")
+
 
 class MessageContactTool(BaseTool):
     name = "message_contact"
-    description = "Opens a chat or messaging window with a contact on WhatsApp or default messaging app."
+    description = (
+        "Discovers installed messaging apps, searches real contacts inside the selected app (or address book fallback), "
+        "clarifies ambiguities, and sends verified messages after explicit user approval."
+    )
     permission_level = PermissionLevel.SAFE
     args_schema = MessageContactInput
 
-    def execute(self, contact_name: str, message_text: Optional[str] = None) -> ToolResult:
-        logger.info(f"Executing message_contact for '{contact_name}'")
+    def execute(
+        self,
+        contact_name: str,
+        message_text: Optional[str] = None,
+        app_name: Optional[str] = None,
+        explicit_app: bool = False,
+        selected_contact_id: Optional[str] = None,
+        send_mode: str = "auto",
+        resolved_entity: Optional[Dict[str, Any]] = None,
+    ) -> ToolResult:
+        logger.info(
+            f"Executing message_contact (app={app_name or 'auto'}, explicit={explicit_app}, mode={send_mode})"
+        )
+
+        # 1. Verified driver dispatch (post-confirmation / live desktop UIA or explicit non-WhatsApp app)
+        if send_mode != "draft" and message_text and message_text.strip() and (resolved_entity or app_name):
+            from app.platform.drivers.broker import app_capability_broker
+            from app.platform.uia_windows import uia_client
+
+            norm_app = app_capability_broker._normalize_app_id(app_name) if app_name else None
+            if resolved_entity or (norm_app and norm_app != "whatsapp") or (norm_app == "whatsapp" and uia_client._can_touch_desktop()):
+                outcome = app_capability_broker.send_verified_message(
+                    contact_name=contact_name,
+                    message_text=message_text.strip(),
+                    app_name=norm_app or app_name,
+                    explicit_app=explicit_app,
+                    selected_contact_id=selected_contact_id,
+                    entity_payload=resolved_entity,
+                )
+                return ToolResult(
+                    tool_name=self.name,
+                    success=outcome.success,
+                    execution_status=outcome.execution_status,
+                    message=outcome.message,
+                    data=outcome.data,
+                    error=outcome.error,
+                    needs_clarification=outcome.needs_clarification,
+                    clarification_type=outcome.clarification_type,
+                    options=outcome.options,
+                )
+
+        # 2. Strict explicit-app protection: never open wa.me when user asked for Telegram/Teams/etc.
+        from app.platform.drivers.broker import app_capability_broker
+        if app_name and app_capability_broker._normalize_app_id(app_name) != "whatsapp":
+            return ToolResult(
+                tool_name=self.name,
+                success=False,
+                execution_status=ExecutionStatus.UNSUPPORTED,
+                message=f"Boss, {app_name} cannot send automated messages without a live signed-in desktop/API session.",
+                error="EXPLICIT_APP_UNAVAILABLE",
+            )
+
+        # 3. Honest WhatsApp Web / URL draft fallback using SQLite contacts (never claims sent)
         matches = find_matching_contacts(contact_name)
 
         if not matches:
             return ToolResult(
                 tool_name=self.name,
                 success=False,
-                message=f"Boss, I couldn't find '{contact_name}' in your contacts.",
+                execution_status=ExecutionStatus.FAILED,
+                message=f"Boss, I couldn't find '{contact_name}' in your contacts or an active messaging app.",
                 error="CONTACT_NOT_FOUND"
             )
 

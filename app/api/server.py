@@ -16,10 +16,12 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any
 from pathlib import Path
+import hashlib
+import html
 import os
 import json
 import shutil
@@ -81,6 +83,21 @@ async def lifespan(app: FastAPI):
                 logger.info(f"Startup executive checkpoint recovery: {recovery_summary}")
     except Exception as ex:
         logger.warning(f"Startup executive recovery warning: {ex}")
+    try:
+        import threading
+
+        def _warm_caches():
+            try:
+                from app.tools.apps import AppDetector
+                from app.platform import capability_registry
+                AppDetector.get_installed_apps()
+                capability_registry.refresh()
+            except Exception:
+                pass
+
+        threading.Thread(target=_warm_caches, daemon=True, name="DADUS-CacheWarm").start()
+    except Exception:
+        pass
     yield
     try:
         discovery_service.stop()
@@ -123,7 +140,6 @@ PUBLIC_API_PATHS = {
 OWNER_ONLY_PREFIXES = (
     "/api/settings/",
     "/api/system/",
-    "/api/permissions",
     "/api/mcp",
     "/api/workstation/",
     "/api/gmail/",
@@ -131,7 +147,6 @@ OWNER_ONLY_PREFIXES = (
 
 OWNER_ONLY_EXACT = {
     ("POST", "/api/devices/pairing-code"),
-    ("POST", "/api/devices/register"),
     ("POST", "/api/devices/sync-attached"),
     ("POST", "/api/apps/open"),
     ("POST", "/api/voice/listen"),
@@ -168,7 +183,8 @@ async def enforce_api_security(request: Request, call_next):
             return JSONResponse(status_code=401, content={"detail": "Invalid, expired, or revoked Bearer token."})
         request.state.principal = principal
 
-    if path not in PUBLIC_API_PATHS and request.state.principal is None:
+    is_public_oauth_callback = request.method.upper() == "GET" and path == "/api/gmail/oauth/callback"
+    if path not in PUBLIC_API_PATHS and not is_public_oauth_callback and request.state.principal is None:
         return JSONResponse(status_code=401, content={"detail": "Authentication required."})
 
     if request.state.principal is not None:
@@ -297,11 +313,14 @@ def process_chat(req: ChatRequest, background_tasks: BackgroundTasks, request: R
         # Also speak locally on desktop via SAPI / TTS
         background_tasks.add_task(tts_provider.speak, resp.text, True)
 
-        # Synthesize audio file for web/mobile playback (with cache to eliminate repeat TTS latency)
-        audio_filename = f"resp_{abs(hash(resp.text))}.wav"
-        dest_path = str(settings.DATA_DIR / "audio" / audio_filename)
+        # Deterministic WAV cache key + bounded cache eviction (prevents unbounded disk growth)
+        digest = hashlib.sha256(resp.text.encode("utf-8")).hexdigest()[:16]
+        audio_filename = f"resp_{digest}.wav"
+        audio_dir = settings.DATA_DIR / "audio"
+        dest_path = str(audio_dir / audio_filename)
         if not os.path.exists(dest_path):
             synthesized = tts_provider.synthesize_to_file(resp.text, dest_path)
+            _prune_audio_cache(audio_dir)
         else:
             synthesized = dest_path
 
@@ -426,6 +445,16 @@ def trigger_voice_listen(request: Request, req: Optional[VoiceListenRequest] = N
 # ==========================================
 # Audio Streaming Endpoint
 # ==========================================
+def _prune_audio_cache(audio_dir: Path, max_files: int = 40) -> None:
+    """Keep generated TTS audio cache bounded by mtime."""
+    try:
+        files = sorted(audio_dir.glob("resp_*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for stale in files[max_files:]:
+            stale.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 @app.get("/api/audio/{filename}")
 def get_audio_file(filename: str):
     """Serve synthesized audio WAV file with canonical path containment."""
@@ -671,6 +700,12 @@ def auto_enroll_device_endpoint(
     except PairingAuthError as ex:
         raise HTTPException(status_code=ex.status_code, detail=ex.message)
 
+    try:
+        from app.platform import capability_registry
+        capability_registry.refresh(force=True)
+    except Exception:
+        pass
+
     return {
         "status": "enrolled",
         "is_new": is_new,
@@ -837,20 +872,6 @@ def sync_attached_hardware_devices(request: Request):
         "synced_count": len(synced),
         "devices": [d.model_dump() if hasattr(d, "model_dump") else d.dict() for d in synced]
     }
-
-
-@app.post("/api/devices/register")
-def register_connected_device(device_data: Dict[str, Any], request: Request):
-    """Register a new device or mobile client (owner-only with lock-screen & audit check)."""
-    from app.security.lock_screen import check_lock_screen_restriction
-    lock_refusal = check_lock_screen_restriction("register_device")
-    if lock_refusal:
-        raise HTTPException(status_code=403, detail=lock_refusal)
-    from app.devices import ConnectedDevice
-    dev = ConnectedDevice(**device_data)
-    registered = device_manager.register_device(dev)
-    tool_registry._log_audit("[API POST /api/devices/register]", "register_device", {"device_id": registered.device_id, "role": registered.role}, "SAFE", "EXECUTED", "Device registered", device_id=_caller_device_id(request))
-    return {"success": True, "device": registered.model_dump() if hasattr(registered, "model_dump") else registered.dict()}
 
 
 @app.get("/api/apps")
@@ -1026,6 +1047,184 @@ def get_gmail_insights(request: Request, query: Optional[str] = None):
     )
     return res.to_dict()
 
+
+@app.get("/api/gmail/oauth/status")
+def get_gmail_oauth_status():
+    """Return safe Gmail OAuth configuration and connection status (owner-only)."""
+    from app.tools.gmail import GmailClient
+    return {"success": True, **GmailClient.get_connection_status()}
+
+
+@app.post("/api/gmail/oauth/client-config")
+def save_gmail_oauth_client_config(payload: Dict[str, Any], request: Request):
+    """Save Google Cloud OAuth Client ID/Secret or credentials.json safely (owner-only)."""
+    from app.security.lock_screen import check_lock_screen_restriction
+    lock_refusal = check_lock_screen_restriction("gmail_oauth_config")
+    if lock_refusal:
+        raise HTTPException(status_code=403, detail=lock_refusal)
+
+    from app.tools.gmail import GmailClient
+    try:
+        saved = GmailClient.save_oauth_client_config(
+            client_id=payload.get("client_id"),
+            client_secret=payload.get("client_secret"),
+            raw_json=payload.get("raw_json"),
+        )
+    except ValueError as ex:
+        raise HTTPException(status_code=400, detail=str(ex))
+    except Exception as ex:
+        raise HTTPException(status_code=400, detail=f"Invalid OAuth client config: {ex}")
+
+    tool_registry._log_audit(
+        "[API POST /api/gmail/oauth/client-config]",
+        "gmail_oauth_config",
+        {"client_type": saved.get("client_type")},
+        "SENSITIVE",
+        "EXECUTED",
+        "Google OAuth client config saved",
+        device_id=_caller_device_id(request),
+    )
+    return {"success": True, **saved}
+
+
+def _resolve_loopback_gmail_redirect_uri(request: Request) -> str:
+    """Builds a loopback-only OAuth callback URL matching localhost or 127.0.0.1."""
+    raw_host = (request.headers.get("host") or "").strip().lower()
+    host_only = raw_host.split(":", 1)[0]
+    port = int(getattr(settings, "API_PORT", 8000))
+    if host_only in ("localhost", "127.0.0.1"):
+        port_part = f":{raw_host.split(':', 1)[1]}" if ":" in raw_host and raw_host.split(":", 1)[1].isdigit() else f":{port}"
+        return f"http://{host_only}{port_part}/api/gmail/oauth/callback"
+    return f"http://127.0.0.1:{port}/api/gmail/oauth/callback"
+
+
+@app.post("/api/gmail/oauth/start")
+def start_gmail_oauth(request: Request):
+    """Start Google OAuth 2.0 + PKCE authorization flow for Gmail (owner-only)."""
+    from app.security.lock_screen import check_lock_screen_restriction
+    lock_refusal = check_lock_screen_restriction("gmail_oauth_start")
+    if lock_refusal:
+        raise HTTPException(status_code=403, detail=lock_refusal)
+
+    from app.tools.gmail import GmailClient
+    redirect_uri = _resolve_loopback_gmail_redirect_uri(request)
+    try:
+        flow = GmailClient.start_oauth_flow(
+            redirect_uri=redirect_uri,
+            device_id=_caller_device_id(request),
+        )
+    except ValueError as ex:
+        if "GMAIL_CLIENT_CONFIG_MISSING" in str(ex):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "success": False,
+                    "error": "GMAIL_CLIENT_CONFIG_MISSING",
+                    "detail": "Google OAuth Client ID and Client Secret are required before signing in with Google.",
+                    "redirect_uris": [
+                        f"http://localhost:{int(getattr(settings, 'API_PORT', 8000))}/api/gmail/oauth/callback",
+                        f"http://127.0.0.1:{int(getattr(settings, 'API_PORT', 8000))}/api/gmail/oauth/callback",
+                    ],
+                },
+            )
+        raise HTTPException(status_code=400, detail=str(ex))
+
+    tool_registry._log_audit(
+        "[API POST /api/gmail/oauth/start]",
+        "gmail_oauth_start",
+        {"redirect_uri": redirect_uri},
+        "SENSITIVE",
+        "EXECUTED",
+        "Started Gmail OAuth authorization flow",
+        device_id=_caller_device_id(request),
+    )
+    return {
+        "success": True,
+        "auth_url": flow["auth_url"],
+        "redirect_uri": flow["redirect_uri"],
+        "scopes": flow["scopes"],
+        "expires_in": flow["expires_in"],
+    }
+
+
+@app.get("/api/gmail/oauth/callback", response_class=HTMLResponse)
+def complete_gmail_oauth_callback(
+    code: Optional[str] = None,
+    state: Optional[str] = None,
+    error: Optional[str] = None,
+):
+    """OAuth 2.0 browser redirect endpoint guarded by single-use expiring CSRF state + PKCE."""
+    from app.tools.gmail import GmailClient
+    result = GmailClient.complete_oauth_callback(code=code, state=state, error=error)
+    ok = bool(result.get("success"))
+    tool_registry._log_audit(
+        "[API GET /api/gmail/oauth/callback]",
+        "gmail_oauth_callback",
+        {"success": ok, "error": result.get("error")},
+        "SENSITIVE",
+        "EXECUTED" if ok else "FAILED",
+        str(result.get("message") or ""),
+    )
+
+    title_text = "Gmail Connected to DADUS AI" if ok else "Gmail Authorization Failed"
+    msg_text = html.escape(str(result.get("message") or title_text))
+    accent = "#10b981" if ok else "#ef4444"
+    payload_json = json.dumps({"type": "dadus-gmail-oauth", "success": ok, "message": str(result.get("message") or "")})
+    body = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>{title_text}</title>
+  <style>
+    body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #070b14; color: #f8fafc; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }}
+    .card {{ max-width: 480px; background: rgba(15, 23, 42, 0.92); border: 1px solid {accent}; border-radius: 14px; padding: 28px; text-align: center; box-shadow: 0 20px 50px rgba(0,0,0,0.45); }}
+    h2 {{ margin: 0 0 12px; color: {accent}; font-size: 1.25rem; }}
+    p {{ color: #cbd5e1; line-height: 1.5; font-size: 0.92rem; margin: 0 0 20px; }}
+    button {{ background: {accent}; color: #041016; border: none; border-radius: 8px; padding: 10px 18px; font-weight: 700; cursor: pointer; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>{title_text}</h2>
+    <p>{msg_text}</p>
+    <button onclick="window.close()">Close Tab</button>
+  </div>
+  <script>
+    (function() {{
+      try {{
+        if (window.opener && !window.opener.closed) {{
+          window.opener.postMessage({payload_json}, window.location.origin);
+        }}
+      }} catch (e) {{}}
+      {"setTimeout(function() { try { window.close(); } catch (e) {} }, 1800);" if ok else ""}
+    }})();
+  </script>
+</body>
+</html>"""
+    return HTMLResponse(content=body, status_code=200 if ok else 400)
+
+
+@app.post("/api/gmail/oauth/disconnect")
+def disconnect_gmail_oauth(request: Request):
+    """Purge saved Gmail OAuth tokens from the host (owner-only)."""
+    from app.security.lock_screen import check_lock_screen_restriction
+    lock_refusal = check_lock_screen_restriction("gmail_oauth_disconnect")
+    if lock_refusal:
+        raise HTTPException(status_code=403, detail=lock_refusal)
+
+    from app.tools.gmail import GmailClient
+    ok = GmailClient.disconnect()
+    tool_registry._log_audit(
+        "[API POST /api/gmail/oauth/disconnect]",
+        "gmail_oauth_disconnect",
+        {},
+        "SENSITIVE",
+        "EXECUTED" if ok else "FAILED",
+        "Disconnected Gmail OAuth session" if ok else "Failed to remove Gmail token",
+        device_id=_caller_device_id(request),
+    )
+    return {"success": ok, "connected": GmailClient.is_connected()}
+
 @app.get("/api/system/autostart")
 def get_autostart_status():
     """Check if DADUS is configured to launch on Windows login."""
@@ -1084,14 +1283,12 @@ def set_autostart_status(payload: Dict[str, bool], request: Request):
     return {"success": success, "enabled": autostart_manager.is_autostart_enabled()}
 
 @app.get("/api/system/permissions")
-@app.get("/api/permissions")
 def get_system_permissions():
     """Retrieve full catalog of capability permissions and their current toggle states."""
     from app.security.permissions import permission_manager
     return permission_manager.get_all_permissions()
 
 @app.post("/api/system/permissions")
-@app.post("/api/permissions")
 def update_system_permissions(payload: Dict[str, Any], request: Request):
     """
     Update granular capability permissions (owner-only with lock-screen & audit).
@@ -1129,9 +1326,10 @@ def get_device_info_endpoint():
     return {"success": True, "device": platform_adapter.get_device_info().to_dict()}
 
 @app.get("/api/device/capabilities")
-def get_device_capabilities_endpoint():
+def get_device_capabilities_endpoint(refresh: bool = False):
     """Returns indexed applications and integration channels mapped by capability."""
     from app.platform import capability_registry
+    capability_registry.refresh(force=bool(refresh))
     return {"success": True, "capabilities": capability_registry.list_all_capabilities()}
 
 
@@ -1150,6 +1348,7 @@ def get_mobile_policy_endpoint():
 
     llm_cfg = llm_manager.get_config(include_secret=False)
     active_backend = llm_manager.resolve_active_backend()
+    gmail_status = GmailClient.get_connection_status()
     return {
         "success": True,
         "financial_transactions_allowed": False,
@@ -1166,13 +1365,11 @@ def get_mobile_policy_endpoint():
             "llm_ready": active_backend is not None,
         },
         "gmail_status": {
-            "connected": GmailClient.is_connected(),
-            "token_location": "data/credentials/gmail_token.json",
-            "required_scopes": [
-                "https://www.googleapis.com/auth/gmail.readonly",
-                "https://www.googleapis.com/auth/gmail.compose",
-                "https://www.googleapis.com/auth/gmail.send",
-            ],
+            "connected": gmail_status["connected"],
+            "client_configured": gmail_status["client_configured"],
+            "account_email": gmail_status["account_email"],
+            "token_location": gmail_status["token_location"],
+            "required_scopes": gmail_status["required_scopes"],
         },
         "execution_states": [
             "REQUESTED",

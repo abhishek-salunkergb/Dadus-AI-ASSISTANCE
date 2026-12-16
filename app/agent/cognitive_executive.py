@@ -57,7 +57,13 @@ TOOL_SIDE_EFFECT_MAP: Dict[str, StepSideEffectClass] = {
     "list_contacts": StepSideEffectClass.READ_ONLY,
     "find_contact": StepSideEffectClass.READ_ONLY,
     "list_installed_apps": StepSideEffectClass.READ_ONLY,
+    "discover_capabilities": StepSideEffectClass.READ_ONLY,
+    "search_app_entities": StepSideEffectClass.READ_ONLY,
+    "inspect_app": StepSideEffectClass.READ_ONLY,
     "search_files": StepSideEffectClass.READ_ONLY,
+    "read_document": StepSideEffectClass.READ_ONLY,
+    "read_webpage": StepSideEffectClass.READ_ONLY,
+    "fetch_web_search": StepSideEffectClass.READ_ONLY,
     "find_recruiter_emails": StepSideEffectClass.READ_ONLY,
     "read_latest_email": StepSideEffectClass.READ_ONLY,
     "search_emails": StepSideEffectClass.READ_ONLY,
@@ -92,8 +98,10 @@ TOOL_SIDE_EFFECT_MAP: Dict[str, StepSideEffectClass] = {
     "send_email": StepSideEffectClass.NON_IDEMPOTENT_EXTERNAL,
     "draft_email": StepSideEffectClass.NON_IDEMPOTENT_EXTERNAL,
     "message_contact": StepSideEffectClass.NON_IDEMPOTENT_EXTERNAL,
+    "app_interact": StepSideEffectClass.NON_IDEMPOTENT_EXTERNAL,
     "call_contact": StepSideEffectClass.NON_IDEMPOTENT_EXTERNAL,
     "delete_file_or_folder": StepSideEffectClass.NON_IDEMPOTENT_EXTERNAL,
+    "create_document": StepSideEffectClass.NON_IDEMPOTENT_EXTERNAL,
     "delete_task": StepSideEffectClass.NON_IDEMPOTENT_EXTERNAL,
     "delete_reminder": StepSideEffectClass.NON_IDEMPOTENT_EXTERNAL,
     "delete_contact": StepSideEffectClass.NON_IDEMPOTENT_EXTERNAL,
@@ -1558,9 +1566,10 @@ class CognitiveExecutive:
         response_cls: Any,
         device_id: Optional[str] = None,
         session_context: Optional[Dict[str, Any]] = None,
-        max_steps: int = 4,
+        max_steps: Optional[int] = None,
     ) -> Any:
         """Execute an LLM-routed adaptive ReAct workflow with per-step checkpoints and bounded recovery."""
+        effective_max = max_steps or settings.EXECUTIVE_MAX_STEPS
         cp, block_msg = self.start_plan(
             goal=user_input,
             session=session,
@@ -1568,7 +1577,7 @@ class CognitiveExecutive:
             initial_call=initial_call,
             mode="adaptive",
             model_tier=initial_call.model_tier,
-            max_steps=max_steps,
+            max_steps=effective_max,
         )
         if block_msg or cp is None:
             TurnStateGate.transition(session, TurnState.BLOCKED, execution_path=TurnExecutionPath.BLOCKED)
@@ -1587,7 +1596,7 @@ class CognitiveExecutive:
         last_tool_result: Optional[ToolResult] = None
         executed_tools: List[str] = []
 
-        for step_idx in range(min(max_steps, cp.max_steps)):
+        for step_idx in range(min(effective_max, cp.max_steps)):
             if not current_call or not current_call.tool_name:
                 break
 
@@ -1622,6 +1631,7 @@ class CognitiveExecutive:
                     arguments=dict(current_call.arguments),
                     clarification_type=tool_result.clarification_type or "app_choice",
                     options=tool_result.options or [],
+                    context_data={"original_goal": user_input},
                 )
                 session.pending_clarification = clar
                 self.pause(

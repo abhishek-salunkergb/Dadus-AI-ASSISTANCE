@@ -378,9 +378,54 @@
                 <h2 class="panel-heading">Recruiter Communications & Job Pipeline</h2>
                 <p class="panel-sub">Verified recruiter outreach, interview requests, and application updates.</p>
               </div>
-              <div style="display:flex; gap:10px;">
+              <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
                 <button id="openWebGmailBtn" class="ghost-btn">Open Gmail</button>
                 <button id="refreshGmailBtn" class="primary-btn">Scan Recruiter Emails</button>
+              </div>
+            </div>
+
+            <!-- Gmail OAuth Connection & Setup Card -->
+            <div id="gmailOauthCard" style="margin-bottom:16px; padding:14px 16px; background:rgba(15, 23, 42, 0.72); border:1px solid rgba(56, 189, 248, 0.22); border-radius:12px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+                <div>
+                  <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                    <span style="font-size:0.9rem; font-weight:600; color:#f8fafc;">Gmail OAuth 2.0 Integration</span>
+                    <span id="gmailOauthBadge" class="badge" style="background:rgba(245, 158, 11, 0.18); color:#fbbf24; padding:3px 9px; border-radius:6px; font-size:0.72rem; font-weight:600;">Checking...</span>
+                  </div>
+                  <div id="gmailOauthMeta" style="font-size:0.78rem; color:#94a3b8; margin-top:4px;">Checking local OAuth configuration and token state...</div>
+                </div>
+                <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                  <button id="toggleGmailSetupBtn" class="ghost-btn" style="font-size:0.78rem; padding:6px 11px;">OAuth Client Setup</button>
+                  <button id="connectGmailBtn" class="primary-btn" style="font-size:0.8rem; padding:7px 14px;">Connect Gmail</button>
+                  <button id="disconnectGmailBtn" class="ghost-btn" style="font-size:0.78rem; padding:6px 11px; color:#f87171; border-color:rgba(239,68,68,0.35); display:none;">Disconnect</button>
+                </div>
+              </div>
+              <div id="gmailOauthStatusMsg" style="display:none; margin-top:10px; font-size:0.8rem; color:#93c5fd;"></div>
+
+              <div id="gmailOauthSetupBox" style="display:none; margin-top:14px; padding-top:14px; border-top:1px solid rgba(255,255,255,0.08);">
+                <div style="font-size:0.8rem; color:#cbd5e1; margin-bottom:10px; line-height:1.5;">
+                  1. In Google Cloud Console → <strong>APIs &amp; Services → Credentials</strong>, enable <strong>Gmail API</strong> and create an <strong>OAuth 2.0 Client ID</strong> (Desktop app or Web application).<br />
+                  2. Add authorized redirect URI: <code id="gmailRedirectHint" style="color:#38bdf8;">http://127.0.0.1:8000/api/gmail/oauth/callback</code> (and <code>http://localhost:8000/api/gmail/oauth/callback</code>).<br />
+                  3. Paste your Client ID &amp; Client Secret below (or paste the downloaded <code>credentials.json</code> contents). Saved locally only in <code>data/credentials/</code>.
+                </div>
+                <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:10px; margin-bottom:10px;">
+                  <div>
+                    <label for="gmailClientIdInput" style="display:block; font-size:0.74rem; color:#94a3b8; margin-bottom:4px;">Google OAuth Client ID</label>
+                    <input type="text" id="gmailClientIdInput" placeholder="xxxx.apps.googleusercontent.com" style="width:100%; padding:7px 10px; border-radius:8px; border:1px solid rgba(255,255,255,0.16); background:rgba(2,6,23,0.75); color:#f8fafc; font-size:0.8rem;" />
+                  </div>
+                  <div>
+                    <label for="gmailClientSecretInput" style="display:block; font-size:0.74rem; color:#94a3b8; margin-bottom:4px;">Google OAuth Client Secret</label>
+                    <input type="password" id="gmailClientSecretInput" placeholder="GOCSPX-..." style="width:100%; padding:7px 10px; border-radius:8px; border:1px solid rgba(255,255,255,0.16); background:rgba(2,6,23,0.75); color:#f8fafc; font-size:0.8rem;" />
+                  </div>
+                </div>
+                <div style="margin-bottom:10px;">
+                  <label for="gmailRawJsonInput" style="display:block; font-size:0.74rem; color:#94a3b8; margin-bottom:4px;">Or paste downloaded Google credentials.json</label>
+                  <textarea id="gmailRawJsonInput" rows="3" placeholder='{"installed":{"client_id":"...","client_secret":"..."}}' style="width:100%; padding:7px 10px; border-radius:8px; border:1px solid rgba(255,255,255,0.16); background:rgba(2,6,23,0.75); color:#f8fafc; font-size:0.78rem; font-family:monospace;"></textarea>
+                </div>
+                <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+                  <button id="saveGmailClientCfgBtn" class="primary-btn" style="font-size:0.8rem; padding:7px 14px;">Save OAuth Client &amp; Connect</button>
+                  <span style="font-size:0.74rem; color:#94a3b8;">Permissions requested: Read, Draft, Send (sending always asks your explicit approval)</span>
+                </div>
               </div>
             </div>
 
@@ -848,6 +893,32 @@
 
                 <div style="margin-top: 14px; padding: 10px; background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.2); border-radius: 8px; font-size: 0.78rem; color: #10b981;">
                   🛡️ <strong>Safety Guarantee:</strong> Disabling any capability instantly cuts backend tool execution. Device Unlocking via voice is permanently forbidden to preserve OS biometric and password integrity.
+                </div>
+              </div>
+
+              <div class="settings-card" id="runtimeDiagnosticsCard" style="grid-column: 1 / -1;">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 8px;">
+                  <div>
+                    <h3 class="settings-card-title" style="margin-bottom: 2px;">Runtime Telemetry, Voice &amp; MCP Diagnostics</h3>
+                    <div style="font-size: 0.78rem; color: #94a3b8;">Live hybrid routing latency, background voice listener health, and MCP protocol readiness.</div>
+                  </div>
+                  <button id="btnRefreshDiagnostics" class="ghost-btn" style="font-size: 0.78rem; padding: 6px 12px;">Refresh Telemetry</button>
+                </div>
+                <div class="setting-item">
+                  <span class="setting-name">Hybrid Routing (Path A vs LLM)</span>
+                  <span class="setting-val" id="diagRoutingVal">Open Settings to load...</span>
+                </div>
+                <div class="setting-item">
+                  <span class="setting-name">Routing Latency Averages</span>
+                  <span class="setting-val" id="diagLatencyVal">-</span>
+                </div>
+                <div class="setting-item">
+                  <span class="setting-name">Voice Background Service</span>
+                  <span class="setting-val" id="diagVoiceVal">-</span>
+                </div>
+                <div class="setting-item">
+                  <span class="setting-name">MCP Server Protocol</span>
+                  <span class="setting-val" id="diagMcpVal">-</span>
                 </div>
               </div>
             </div>

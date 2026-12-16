@@ -1,6 +1,7 @@
 """Universal disambiguation and multi-turn clarification engine for DADUS.
 Eliminates hardcoded branching by resolving selections across options dynamically.
 """
+import os
 import re
 import logging
 from typing import Optional, List, Dict, Any, Tuple
@@ -58,10 +59,16 @@ class ClarificationEngine:
                 # If there are two options, pick the alternate option (index 1)
                 return options[1]
 
-        # 3. Substring match (e.g. user says "use Spotify please")
+        # 3. Substring / filename match (e.g. user says "use Spotify please" or picks a file basename from full paths)
         for opt in options:
             if re.search(rf"\b{re.escape(opt.lower())}\b", lower):
                 return opt
+        for opt in options:
+            if "\\" in opt or "/" in opt:
+                base = os.path.basename(opt).lower()
+                stem = os.path.splitext(base)[0]
+                if base and (base in lower or (len(stem) >= 3 and stem in lower)):
+                    return opt
 
         # 4. Ordinal selection ("first", "second", "2nd", "the third option")
         for pattern, idx in cls.ORDINALS:
@@ -100,7 +107,16 @@ class ClarificationEngine:
         # Dynamic argument key assignment based on clarification type
         ctype = pending.clarification_type or ""
         if ctype == "contact_choice":
-            args["contact_name"] = chosen_option
+            m_choice = re.match(r"^\s*(\d+)\s*:\s*(.+?)(?:\s*\([^)]*\))?\s*$", chosen_option)
+            if m_choice:
+                args["selected_contact_id"] = m_choice.group(1).strip()
+                cleaned_name = re.sub(r"(?:\.\.\.|\u2026)+$", "", m_choice.group(2)).strip()
+                args["contact_name"] = cleaned_name or m_choice.group(2).strip()
+            else:
+                args["contact_name"] = re.sub(r"\s*\([^)]*\)\s*$", "", chosen_option).strip()
+        elif ctype == "messaging_app_choice":
+            args["app_name"] = chosen_option
+            args["explicit_app"] = True
         elif ctype == "contact_delete_choice":
             m_id = re.match(r"^\s*(\d+)\s*:", chosen_option)
             args["contact_name_or_id"] = m_id.group(1) if m_id else chosen_option
@@ -122,7 +138,11 @@ class ClarificationEngine:
             else:
                 args["application"] = chosen_option
         elif ctype == "file_choice":
-            args["path"] = chosen_option
+            if tool_name == "search_files":
+                tool_name = "read_document"
+                args = {"path": chosen_option}
+            else:
+                args["path"] = chosen_option
         elif ctype == "video_choice":
             args["query"] = chosen_option
         else:
@@ -171,8 +191,15 @@ class ClarificationEngine:
             if lower_input in ("no", "nope", "cancel", "nevermind", "never mind", "stop", "abort", "drop it", "don't", "dont", "nothing"):
                 return None, None, "Understood, boss. Cancelled.", False
 
-        # 2. Free-form slot fill clarifications (missing title or time)
-        if ctype in ("reminder_title", "reminder_time", "event_title", "event_time", "alarm_time"):
+        # 2. Free-form slot fill clarifications (missing title, time, or message body)
+        if ctype in ("reminder_title", "reminder_time", "event_title", "event_time", "alarm_time", "message_body"):
+            if ctype == "message_body":
+                slot_val = clean_text.strip()
+                if not slot_val:
+                    return None, None, "Boss, please say or type the message you want me to send.", False
+                args = dict(pending.arguments)
+                args["message_text"] = slot_val
+                return target_tool, args, None, True
             slot_val = re.sub(r"^(?:actually|it'?s|for|at|to|named|called|remind me to)[,\s]+", "", clean_text, flags=re.IGNORECASE).strip(" .?!'\"")
             if not slot_val:
                 return None, None, "Boss, please provide the missing details so I can finish that for you.", False
@@ -227,8 +254,8 @@ class ClarificationEngine:
         # 5. Unresolved: re-prompt user with available options
         if ctype == "contact_choice":
             retry_msg = f"Which contact did you mean, boss? {', '.join(pending.options)}."
-        elif ctype == "app_choice":
-            retry_msg = f"Boss, please specify: {', '.join(pending.options)}."
+        elif ctype in ("app_choice", "messaging_app_choice"):
+            retry_msg = f"Boss, please specify which app: {', '.join(pending.options)}."
         else:
             retry_msg = f"Boss, which option did you mean? {', '.join(pending.options)}."
 

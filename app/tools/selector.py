@@ -11,6 +11,10 @@ TOOL_DOMAINS: Dict[str, Tuple[str, ...]] = {
     "open_app": ("apps_media", "files_projects"),
     "close_app": ("apps_media",),
     "list_installed_apps": ("apps_media",),
+    "discover_capabilities": ("apps_media", "system", "contacts"),
+    "search_app_entities": ("apps_media", "contacts"),
+    "inspect_app": ("apps_media", "system"),
+    "app_interact": ("apps_media", "files_projects"),
     "play_music": ("apps_media",),
     "pause_music": ("apps_media",),
     "resume_music": ("apps_media",),
@@ -24,6 +28,8 @@ TOOL_DOMAINS: Dict[str, Tuple[str, ...]] = {
     "search_web": ("browser",),
     "search_youtube": ("browser", "apps_media"),
     "open_project_github": ("browser", "files_projects"),
+    "read_webpage": ("browser",),
+    "fetch_web_search": ("browser",),
 
     # Gmail
     "open_gmail": ("gmail", "browser"),
@@ -66,6 +72,8 @@ TOOL_DOMAINS: Dict[str, Tuple[str, ...]] = {
 
     # Files & Projects
     "search_files": ("files_projects",),
+    "read_document": ("files_projects",),
+    "create_document": ("files_projects",),
     "delete_file_or_folder": ("files_projects",),
     "open_folder": ("files_projects",),
     "find_project_and_open": ("files_projects",),
@@ -108,10 +116,14 @@ DOMAIN_KEYWORDS: Dict[str, Tuple[str, ...]] = {
         "resume music", "resume song", "resume playback", "resume playing",
         "resume spotify", "resume audio", "skip", "next", "volume", "mute",
         "unmute", "louder", "quieter", "audio", "sound", "media", "video",
+        "capabilities", "discover", "inspect", "interact", "type", "write", "click",
+        "notepad", "teams", "telegram", "window",
     ),
     "browser": (
-        "browser", "chrome", "edge", "firefox", "website", "url", "http", "link",
-        "search", "google", "lookup", "research", "youtube", "watch", "github", "repo",
+        "browser", "chrome", "edge", "firefox", "website", "webpage", "page", "url",
+        "http", "https", "link", "links", "dom", "scrape", "extract", "official",
+        "career", "careers", "search", "google", "lookup", "research", "youtube",
+        "watch", "github", "repo",
     ),
     "gmail": (
         "email", "emails", "mail", "gmail", "inbox", "thread", "sender", "subject",
@@ -120,7 +132,8 @@ DOMAIN_KEYWORDS: Dict[str, Tuple[str, ...]] = {
     ),
     "contacts": (
         "contact", "contacts", "phone", "call", "dial", "ring", "message", "sms",
-        "text", "whatsapp", "number", "address book", "vcf", "import", "someone",
+        "text", "whatsapp", "telegram", "teams", "number", "address book", "vcf",
+        "import", "someone", "chat",
     ),
     "tasks": (
         "task", "tasks", "todo", "to-do", "complete", "done", "finish", "briefing",
@@ -135,10 +148,11 @@ DOMAIN_KEYWORDS: Dict[str, Tuple[str, ...]] = {
         "today", "plan my day", "briefing", "busy", "free slot",
     ),
     "files_projects": (
-        "file", "files", "folder", "directory", "path", "pdf", "download", "downloads",
-        "document", "documents", "delete", "remove", "clean", "project", "code",
-        "vscode", "vs code", "cursor", "editor", "github", "repo", "workstation",
-        "organize",
+        "file", "files", "folder", "directory", "path", "pdf", "docx", "doc", "txt",
+        "markdown", "report", "summary", "summarize", "synopsis", "save", "write",
+        "create", "download", "downloads", "document", "documents", "delete", "remove",
+        "clean", "project", "code", "vscode", "vs code", "cursor", "editor", "github",
+        "repo", "workstation", "organize",
     ),
     "system": (
         "system", "status", "cpu", "ram", "memory usage", "battery", "disk", "time",
@@ -264,6 +278,8 @@ def select_tools(
             matched_domains.update(("gmail", "contacts", "tasks"))
         if session_context.get("active_app") or session_context.get("active_song"):
             matched_domains.add("apps_media")
+        if session_context.get("active_messaging_app") or session_context.get("active_contact"):
+            matched_domains.add("contacts")
         if session_context.get("active_file") or session_context.get("active_project"):
             matched_domains.add("files_projects")
         if session_context.get("active_search_results") or session_context.get("active_search_query"):

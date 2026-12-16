@@ -154,6 +154,10 @@ TOOL_TO_CAPABILITY: Dict[str, str] = {
     "open_app": Capability.APP_CONTROL.value,
     "close_app": Capability.APP_CONTROL.value,
     "list_installed_apps": Capability.APP_CONTROL.value,
+    "discover_capabilities": Capability.APP_CONTROL.value,
+    "search_app_entities": Capability.APP_CONTROL.value,
+    "inspect_app": Capability.APP_CONTROL.value,
+    "app_interact": Capability.APP_CONTROL.value,
     "play_music": Capability.APP_CONTROL.value,
     "pause_music": Capability.SYSTEM_CONTROLS.value,
     "resume_music": Capability.SYSTEM_CONTROLS.value,
@@ -164,9 +168,13 @@ TOOL_TO_CAPABILITY: Dict[str, str] = {
     "search_web": Capability.BROWSER_AUTOMATION.value,
     "search_youtube": Capability.BROWSER_AUTOMATION.value,
     "open_project_github": Capability.BROWSER_AUTOMATION.value,
+    "read_webpage": Capability.BROWSER_AUTOMATION.value,
+    "fetch_web_search": Capability.BROWSER_AUTOMATION.value,
     
     # File & Project access
     "search_files": Capability.FILE_ACCESS.value,
+    "read_document": Capability.FILE_ACCESS.value,
+    "create_document": Capability.FILE_ACCESS.value,
     "open_folder": Capability.FILE_ACCESS.value,
     "find_project_and_open": Capability.FILE_ACCESS.value,
     "save_workstation_state": Capability.FILE_ACCESS.value,
@@ -477,12 +485,32 @@ class SecurityInspector:
                 return PermissionLevel.RESTRICTED, reason
             return PermissionLevel.CONFIRMATION_REQUIRED, "Deletion of files or folders requires your explicit confirmation."
 
+        # 4b. Document creation overwrite safety check (never overwrite existing files silently)
+        if tool_name == "create_document":
+            from app.tools.files import CreateDocumentTool
+            tpath, _, perr = CreateDocumentTool.resolve_target_path(
+                str(arguments.get("filename") or "Summary_Document"),
+                arguments.get("directory"),
+                arguments.get("format"),
+            )
+            if perr and ("restricted" in perr.lower() or "prohibited" in perr.lower()):
+                return PermissionLevel.RESTRICTED, perr
+            if tpath and tpath.exists():
+                return PermissionLevel.CONFIRMATION_REQUIRED, f"Boss, '{tpath}' already exists. Should I overwrite it?"
+
         # 5. Extra checks for individual deletions & bulk alarm cancellation
         if tool_name in ["delete_task", "delete_reminder"]:
             return PermissionLevel.CONFIRMATION_REQUIRED, f"Deleting that {tool_name.split('_')[1]} requires your confirmation."
 
         if tool_name == "cancel_alarm" and bool(arguments.get("cancel_all")):
             return PermissionLevel.CONFIRMATION_REQUIRED, "Boss, this will cancel ALL scheduled alarms. Should I continue?"
+
+        # 6. Dynamic confirmation downgrade only for harmless read/focus actions on non-financial apps
+        if tool_name == "app_interact":
+            act = str(arguments.get("action") or "").strip().lower()
+            if act in ("inspect", "focus"):
+                return PermissionLevel.SAFE, None
+            return PermissionLevel.CONFIRMATION_REQUIRED, "Controlling desktop application UI requires your explicit confirmation."
 
         return base_level, None
 

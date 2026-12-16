@@ -308,9 +308,231 @@ class WindowsPlatformAdapter(BasePlatformAdapter):
                     "is_available": True,
                     "priority": 100
                 }
-            ]
+            ],
+            "messaging": self._discover_messaging_providers(),
+            "desktop_ui_automation": self._discover_uia_providers(),
+            "documents": self._discover_document_providers(),
         }
         return registry_map
+
+    def _discover_document_providers(self) -> List[Dict[str, Any]]:
+        """Discover installed document creation/reading applications and libraries cleanly."""
+        providers: List[Dict[str, Any]] = []
+        has_docx_lib = False
+        has_pdf_lib = False
+        try:
+            import docx  # noqa: F401
+            has_docx_lib = True
+        except Exception:
+            pass
+        try:
+            import pypdf  # noqa: F401
+            has_pdf_lib = True
+        except Exception:
+            pass
+
+        try:
+            from app.tools.apps import AppDetector
+            apps = AppDetector.get_installed_apps()
+            word_info = apps.get("word") or apps.get("microsoft word") or apps.get("winword")
+        except Exception:
+            word_info = None
+
+        providers.append({
+            "app_id": "word_docx",
+            "app_name": "Microsoft Word (.docx)" if word_info else "DOCX Document Writer",
+            "capability": "create_document",
+            "capabilities": ["create_document", "read_document", "docx"],
+            "integration_type": "native_api" if has_docx_lib else "desktop_executable",
+            "interface_tier": "native_api" if has_docx_lib else ("os_protocol" if word_info else "draft_only"),
+            "identifier": word_info.executable_or_path if word_info else "python-docx",
+            "formats": [".docx"],
+            "is_available": has_docx_lib or bool(word_info),
+            "supports_verification": has_docx_lib,
+            "priority": 100 if has_docx_lib else 70,
+        })
+        providers.append({
+            "app_id": "pdf_reader",
+            "app_name": "PDF Document Extractor",
+            "capability": "read_document",
+            "capabilities": ["read_document", "pdf"],
+            "integration_type": "native_api",
+            "interface_tier": "native_api" if has_pdf_lib else "draft_only",
+            "identifier": "pypdf",
+            "formats": [".pdf"],
+            "is_available": has_pdf_lib,
+            "supports_verification": has_pdf_lib,
+            "priority": 95 if has_pdf_lib else 0,
+        })
+        providers.append({
+            "app_id": "markdown_text",
+            "app_name": "Notepad / Markdown (.md, .txt)",
+            "capability": "create_document",
+            "capabilities": ["create_document", "read_document", "desktop_ui_automation"],
+            "integration_type": "native_api",
+            "interface_tier": "native_api",
+            "identifier": "notepad.exe",
+            "formats": [".md", ".txt"],
+            "is_available": True,
+            "supports_verification": True,
+            "priority": 85,
+        })
+        return providers
+
+    def _discover_messaging_providers(self) -> List[Dict[str, Any]]:
+        """Dynamically discover installed desktop/companion messaging providers with interface tiers."""
+        providers: List[Dict[str, Any]] = []
+        running_names = set()
+        try:
+            for proc in psutil.process_iter(["name"]):
+                pname = (proc.info.get("name") or "").lower().replace(".exe", "")
+                if pname:
+                    running_names.add(pname)
+        except Exception:
+            pass
+
+        try:
+            from app.tools.apps import AppDetector
+
+            msg_apps = AppDetector.get_installed_messaging_apps()
+            if "whatsapp" in msg_apps:
+                wa = msg_apps["whatsapp"]
+                wa_running = any(p in running_names for p in ("whatsapp.root", "whatsapp"))
+                providers.append({
+                    "app_id": "whatsapp",
+                    "app_name": "WhatsApp Desktop",
+                    "capability": "send_message",
+                    "capabilities": ["messaging", "send_message", "search_contacts", "open_chat"],
+                    "integration_type": wa.source,
+                    "interface_tier": "desktop_uia" if wa.source != "protocol" else "draft_only",
+                    "identifier": f"shell:AppsFolder\\{wa.app_id}" if wa.app_id else wa.executable_or_path,
+                    "is_available": True,
+                    "is_running": wa_running,
+                    "supports_autonomous_send": wa.source != "protocol",
+                    "supports_verification": wa.source != "protocol",
+                    "priority": 100 if wa_running else 95,
+                })
+
+            if "telegram" in msg_apps:
+                tg = msg_apps["telegram"]
+                tg_running = "telegram" in running_names
+                providers.append({
+                    "app_id": "telegram",
+                    "app_name": "Telegram Desktop",
+                    "capability": "send_message",
+                    "capabilities": ["messaging", "search_contacts", "open_chat"],
+                    "integration_type": tg.source,
+                    "interface_tier": "desktop_uia",
+                    "identifier": tg.executable_or_path,
+                    "is_available": True,
+                    "is_running": tg_running,
+                    "supports_autonomous_send": False,
+                    "supports_verification": True,
+                    "priority": 85 if tg_running else 75,
+                })
+
+            if "teams" in msg_apps:
+                tm = msg_apps["teams"]
+                tm_running = any(p in running_names for p in ("ms-teams", "teams"))
+                providers.append({
+                    "app_id": "teams",
+                    "app_name": "Microsoft Teams",
+                    "capability": "send_message",
+                    "capabilities": ["messaging", "search_contacts", "desktop_ui_automation"],
+                    "integration_type": tm.source,
+                    "interface_tier": "desktop_uia",
+                    "identifier": f"shell:AppsFolder\\{tm.app_id}" if tm.app_id else tm.executable_or_path,
+                    "is_available": True,
+                    "is_running": tm_running,
+                    "supports_autonomous_send": False,
+                    "supports_verification": True,
+                    "priority": 70,
+                })
+
+            if "phone_link" in msg_apps:
+                pl = msg_apps["phone_link"]
+                pl_running = "phoneexperiencehost" in running_names
+                providers.append({
+                    "app_id": "phone_link",
+                    "app_name": "Phone Link",
+                    "capability": "send_message",
+                    "capabilities": ["messaging", "calling"],
+                    "integration_type": pl.source,
+                    "interface_tier": "os_protocol" if pl.protocol_uri else "desktop_uia",
+                    "identifier": pl.executable_or_path,
+                    "is_available": True,
+                    "is_running": pl_running,
+                    "supports_autonomous_send": False,
+                    "supports_verification": False,
+                    "priority": 65,
+                })
+        except Exception as ex:
+            logger.debug(f"Dynamic messaging provider scan notice: {ex}")
+
+        # Include paired online Android companion SMS/messaging capability when connected
+        try:
+            from app.devices.device_manager import DeviceType, device_manager
+
+            android_devs = [
+                d for d in device_manager.list_devices()
+                if d.device_type == DeviceType.ANDROID_MOBILE and not d.is_revoked
+            ]
+            if android_devs:
+                providers.append({
+                    "app_id": "android_sms",
+                    "app_name": f"Android SMS ({android_devs[0].name})",
+                    "capability": "send_message",
+                    "capabilities": ["messaging", "sms", "calling"],
+                    "integration_type": "android_companion",
+                    "interface_tier": "android_companion",
+                    "identifier": android_devs[0].device_id,
+                    "is_available": True,
+                    "is_running": True,
+                    "supports_autonomous_send": True,
+                    "supports_verification": False,
+                    "priority": 60,
+                })
+        except Exception:
+            pass
+
+        if not any(p.get("app_id") == "whatsapp" for p in providers):
+            providers.append({
+                "app_id": "whatsapp",
+                "app_name": "WhatsApp Web Draft",
+                "capability": "send_message",
+                "capabilities": ["messaging"],
+                "integration_type": "web_client",
+                "interface_tier": "draft_only",
+                "identifier": "https://wa.me/",
+                "is_available": True,
+                "is_running": False,
+                "supports_autonomous_send": False,
+                "supports_verification": False,
+                "priority": 40,
+            })
+
+        return providers
+
+    def _discover_uia_providers(self) -> List[Dict[str, Any]]:
+        """Report Windows UI Automation readiness and notable active desktop targets."""
+        try:
+            from app.platform.uia_windows import uia_client
+
+            avail = uia_client.is_available()
+            return [{
+                "app_id": "windows_uia",
+                "app_name": "Windows UI Automation",
+                "capability": "desktop_ui_automation",
+                "integration_type": "native_uia",
+                "interface_tier": "desktop_uia",
+                "identifier": "UIAutomationCore.dll",
+                "is_available": avail,
+                "supports_autonomous_execution": avail,
+                "supports_verification": avail,
+                "priority": 90 if avail else 0,
+            }]
+        except Exception:
+            return []
 
     def launch_camera(self, mode: str = "photo") -> bool:
         """Launches native Windows Camera app via registered protocol."""

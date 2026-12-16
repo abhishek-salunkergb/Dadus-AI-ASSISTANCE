@@ -5,8 +5,14 @@ from app.tools.base import BaseTool, ToolResult
 from app.tools.registry import ToolRegistry, tool_registry
 
 from app.tools.apps import OpenAppTool, CloseAppTool, ListInstalledAppsTool
+from app.tools.app_interaction import (
+    DiscoverCapabilitiesTool,
+    SearchAppEntitiesTool,
+    InspectAppTool,
+    InteractWithAppTool,
+)
 from app.tools.music import PlayMusicTool
-from app.tools.browser import OpenBrowserTool, SearchWebTool, SearchYouTubeTool
+from app.tools.browser import OpenBrowserTool, SearchWebTool, SearchYouTubeTool, ReadWebPageTool, FetchWebSearchTool
 from app.tools.system import (
     SetVolumeTool,
     MuteVolumeTool,
@@ -16,7 +22,7 @@ from app.tools.system import (
     LockDeviceTool,
     ToggleBluetoothTool
 )
-from app.tools.files import SearchFilesTool, DeleteFileOrFolderTool
+from app.tools.files import SearchFilesTool, ReadDocumentTool, CreateDocumentTool, DeleteFileOrFolderTool
 from app.tools.reminders import CreateReminderTool, ListRemindersTool, ModifyReminderTool, DeleteReminderTool
 from app.tools.alarms import SetAlarmTool, ListAlarmsTool, CancelAlarmTool, ModifyAlarmTool
 from app.tools.schedule import GetTodayScheduleTool, CreateScheduleItemTool
@@ -62,6 +68,10 @@ def register_default_tools(registry: ToolRegistry = tool_registry) -> None:
         OpenAppTool(),
         CloseAppTool(),
         ListInstalledAppsTool(),
+        DiscoverCapabilitiesTool(),
+        SearchAppEntitiesTool(),
+        InspectAppTool(),
+        InteractWithAppTool(),
         # Music & Media
         PlayMusicTool(),
         PauseMusicTool(),
@@ -71,6 +81,8 @@ def register_default_tools(registry: ToolRegistry = tool_registry) -> None:
         OpenBrowserTool(),
         SearchWebTool(),
         SearchYouTubeTool(),
+        ReadWebPageTool(),
+        FetchWebSearchTool(),
         # Windows System & Hardware
         SetVolumeTool(),
         AdjustVolumeTool(),
@@ -82,6 +94,8 @@ def register_default_tools(registry: ToolRegistry = tool_registry) -> None:
         ToggleBluetoothTool(),
         # Files & Projects
         SearchFilesTool(),
+        ReadDocumentTool(),
+        CreateDocumentTool(),
         DeleteFileOrFolderTool(),
         OpenFolderTool(),
         FindProjectAndOpenTool(),

@@ -90,6 +90,10 @@ class AndroidPlatformAdapter(BasePlatformAdapter):
             "camera": [{"app_name": "Camera", "integration_type": "adb_intent", "identifier": "android.media.action.IMAGE_CAPTURE", "is_available": is_avail, "priority": 100}],
             "calling": [{"app_name": "Dialer", "integration_type": "adb_intent", "identifier": "android.intent.action.DIAL", "is_available": is_avail, "priority": 100}],
             "gallery": [{"app_name": "Photos", "integration_type": "adb_intent", "identifier": "android.intent.action.VIEW", "is_available": is_avail, "priority": 100}],
+            "messaging": [
+                {"app_id": "android_sms", "app_name": "Android SMS", "capability": "send_message", "integration_type": "android_companion", "interface_tier": "native_api", "identifier": "SmsManager", "is_available": is_avail, "priority": 95},
+                {"app_id": "whatsapp", "app_name": "WhatsApp (Android)", "capability": "send_message", "integration_type": "adb_intent", "interface_tier": "draft_only", "identifier": "com.whatsapp", "is_available": is_avail, "priority": 80},
+            ],
         }
 
     def launch_camera(self, mode: str = "photo") -> bool:

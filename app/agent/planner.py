@@ -1,6 +1,7 @@
 """Intelligent multi-step tool planner for DADUS agent.
 Decomposes compound goals into validated tool execution pipelines.
 """
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Dict, Any, Optional, Tuple
 import re
 import json
@@ -18,6 +19,8 @@ class PlanStep(BaseModel):
     tool_name: str
     arguments: Dict[str, Any]
     description: str
+    depends_on: List[int] = Field(default_factory=list)
+    parallel_group: Optional[str] = None
 
 class ExecutionPlan(BaseModel):
     goal: str
@@ -86,19 +89,24 @@ class TaskPlanner:
 
     @classmethod
     def is_multi_step_request(cls, text: str) -> bool:
-        """Detect if user query requires a sequence of multiple tool actions."""
+        """Detect if user query requires a sequence of multiple tool actions (conjunctions or comma-separated verb chains)."""
         lower = text.lower()
         if any(p in lower for p in ["explain what you are doing", "explain before executing", "explain your plan"]):
             return True
         if re.search(r"\b(?:and\s+then|then|and\s+also|after\s+that)\b", lower):
             return True
-        # Only treat 'and' as multi-step if both sides look like distinct action clauses
-        if re.search(r"\band\b", lower):
-            clauses = [c.strip() for c in re.split(r"\band\b", lower) if c.strip()]
-            if len(clauses) >= 2:
-                action_verbs = r"^(?:please\s+|can\s+you\s+)?(?:open|launch|start|close|quit|play|pause|set|create|add|find|search|check|read|send|delete|take|wrap|resume|mute|unmute|lock|turn|remember|list|show)\b"
-                action_clauses = sum(1 for c in clauses if re.search(action_verbs, c))
-                return action_clauses >= 2
+
+        action_verbs = (
+            r"^(?:please\s+|can\s+you\s+)?(?:open|launch|start|close|quit|play|pause|set|create|add|find|"
+            r"search|check|read|summarize|extract|write|save|send|email|whatsapp|telegram|message|delete|"
+            r"take|wrap|resume|mute|unmute|lock|turn|remember|list|show|inspect|tell)\b"
+        )
+        # Split across both conjunctions and comma/semicolon action chains
+        clauses = [c.strip() for c in re.split(r"(?:\b(?:and|then)\b|[,;])", lower) if c.strip()]
+        if len(clauses) >= 2:
+            action_clauses = sum(1 for c in clauses if re.search(action_verbs, c))
+            if action_clauses >= 2:
+                return True
         return False
 
     @classmethod
@@ -185,11 +193,22 @@ class TaskPlanner:
             explanation = f"Boss, I will locate your '{target_proj}' directory and open it directly in {editor}."
             return ExecutionPlan(goal=text, explanation=explanation, steps=steps)
 
-        # 4. LLM-Backed Multi-Step DAG Decomposition (when an LLM backend is active)
-        if llm_manager.resolve_active_backend() is not None:
+        # 4. Adaptive synthesis guard: when a workflow must read/inspect live content and summarize/compose
+        # before creating/sending a derived output, hand off to adaptive CognitiveExecutive/ReAct so the LLM
+        # sees the real extracted text before synthesizing content.
+        requires_content_synthesis = (
+            any(w in lower for w in ("summarize", "summary", "important points", "key points", "analyze", "what do they want"))
+            and any(w in lower for w in ("read", "report", "document", "file", "pdf", "docx", "email"))
+        )
+
+        # 5. LLM-Backed Multi-Step DAG Decomposition (when an LLM backend is active and static DAG applies)
+        if llm_manager.resolve_active_backend() is not None and not requires_content_synthesis:
             llm_plan = cls._create_plan_with_llm(text, device_id=device_id, session_context=session_context)
             if llm_plan:
                 return llm_plan
+
+        if llm_manager.resolve_active_backend() is not None and requires_content_synthesis:
+            return None
 
         # 5. Generalized Sequential Intent Pipeline (offline deterministic fallback)
         clauses = [c.strip() for c in re.split(r"\b(?:and\s+then|then|and\s+also|after\s+that|and)\b", text, flags=re.IGNORECASE) if c.strip()]
@@ -246,11 +265,12 @@ class TaskPlanner:
                 catalog_lines.append(f"- {t.name}({', '.join(props)}): {t.description}")
 
             system_prompt = (
-                "You are DADUS's Multi-Step Task Planner. Decompose the user's compound goal into a sequential JSON execution plan.\n"
+                "You are DADUS's Multi-Step Task Planner. Decompose the user's compound goal into a structured JSON execution plan.\n"
                 "You may reference outputs from earlier steps using {{step_1.data.path}} or {{last_step.data.file_path}}.\n"
+                "For independent read-only steps that can run concurrently, set the same 'parallel_group' string and leave 'depends_on' empty.\n"
                 "Available tools:\n" + "\n".join(catalog_lines) + "\n\n"
                 "Respond ONLY with valid JSON matching:\n"
-                '{"explanation": "Boss, here is my plan: ...", "steps": [{"step_number": 1, "tool_name": "...", "arguments": {...}, "description": "..."}]}'
+                '{"explanation": "Boss, here is my plan: ...", "steps": [{"step_number": 1, "tool_name": "...", "arguments": {...}, "description": "...", "depends_on": [], "parallel_group": null}]}'
             )
 
             resp = llm_manager.chat_completion(
@@ -277,7 +297,9 @@ class TaskPlanner:
                     step_number=idx,
                     tool_name=tname,
                     arguments=s.get("arguments") or {},
-                    description=s.get("description") or tname.replace("_", " ").title()
+                    description=s.get("description") or tname.replace("_", " ").title(),
+                    depends_on=[int(d) for d in (s.get("depends_on") or []) if isinstance(d, (int, str)) and str(d).isdigit()],
+                    parallel_group=str(s["parallel_group"]) if s.get("parallel_group") else None,
                 ))
 
             if len(valid_steps) >= 2:
@@ -297,36 +319,18 @@ class TaskPlanner:
         idempotency_key: Optional[str] = None,
     ) -> Tuple[bool, str, List[Dict[str, Any]]]:
         """Execute each step in the plan sequentially with DAG data-piping and verification."""
+        from app.agent.cognitive_executive import StepSideEffectClass, TOOL_SIDE_EFFECT_MAP
+        from app.security.lock_screen import check_lock_screen_restriction
+        from app.security.financial_guard import inspect_tool_call_financial_policy, record_financial_block
+
         results = []
         messages = []
         all_success = True
         pipeline_context: Dict[str, Any] = {}
+        idx = 0
 
-        for step in plan.steps:
-            from app.security.lock_screen import check_lock_screen_restriction
-            lock_refusal = check_lock_screen_restriction(step.tool_name)
-            if lock_refusal:
-                all_success = False
-                messages.append(lock_refusal)
-                results.append({"step": step.step_number, "tool": step.tool_name, "error": "lock_screen_restriction"})
-                break
-
-            # 1. Resolve dynamic argument references (e.g. {{step_1.data.path}} or {{last_step.data.file_path}})
-            resolved_args = _resolve_template_val(dict(step.arguments), pipeline_context)
-
-            # 1b. Financial policy check on resolved step before tool execution
-            from app.security.financial_guard import inspect_tool_call_financial_policy, record_financial_block
-            is_fin_step, fin_step_reason = inspect_tool_call_financial_policy(step.tool_name, resolved_args, user_input)
-            if is_fin_step:
-                record_financial_block(f"task_planner:step_{step.step_number}", f"{step.tool_name} {resolved_args}")
-                all_success = False
-                messages.append(fin_step_reason or "Blocked financial transaction step.")
-                results.append({"step": step.step_number, "tool": step.tool_name, "error": "FINANCIAL_ACTION_PROHIBITED", "status": "blocked"})
-                for remaining in plan.steps[plan.steps.index(step) + 1:]:
-                    results.append({"step": remaining.step_number, "tool": remaining.tool_name, "status": "skipped"})
-                break
-
-            # 2. Dynamic Auto-piping: If a target parameter is missing but a preceding step produced a path/entity, pipe it forward
+        def _prepare_args(step_obj: PlanStep) -> Dict[str, Any]:
+            resolved_args = _resolve_template_val(dict(step_obj.arguments), pipeline_context)
             if "last_step" in pipeline_context and isinstance(pipeline_context["last_step"], dict):
                 last_data = pipeline_context["last_step"].get("data")
                 if isinstance(last_data, dict):
@@ -336,12 +340,114 @@ class TaskPlanner:
                             resolved_args["path"] = piped_path
                         elif "file_path" in resolved_args and not resolved_args["file_path"]:
                             resolved_args["file_path"] = piped_path
-
                     piped_contact = last_data.get("contact")
                     if isinstance(piped_contact, dict):
                         piped_email = piped_contact.get("email")
                         if piped_email and "recipient" in resolved_args and not resolved_args["recipient"]:
                             resolved_args["recipient"] = piped_email
+            return resolved_args
+
+        while idx < len(plan.steps):
+            step = plan.steps[idx]
+
+            # Safe parallel fan-out for adjacent read-only steps sharing a parallel_group
+            batch = [step]
+            if step.parallel_group and TOOL_SIDE_EFFECT_MAP.get(step.tool_name, StepSideEffectClass.NON_IDEMPOTENT_EXTERNAL) == StepSideEffectClass.READ_ONLY:
+                j = idx + 1
+                while j < len(plan.steps):
+                    nxt = plan.steps[j]
+                    if (
+                        nxt.parallel_group == step.parallel_group
+                        and TOOL_SIDE_EFFECT_MAP.get(nxt.tool_name, StepSideEffectClass.NON_IDEMPOTENT_EXTERNAL) == StepSideEffectClass.READ_ONLY
+                        and not any(d in [b.step_number for b in batch] for d in nxt.depends_on)
+                    ):
+                        batch.append(nxt)
+                        j += 1
+                    else:
+                        break
+
+            if len(batch) > 1:
+                batch_prepped: List[Tuple[PlanStep, Dict[str, Any]]] = []
+                blocked_stop = False
+                for bstep in batch:
+                    lock_ref = check_lock_screen_restriction(bstep.tool_name)
+                    if lock_ref:
+                        all_success = False
+                        messages.append(lock_ref)
+                        results.append({"step": bstep.step_number, "tool": bstep.tool_name, "error": "lock_screen_restriction"})
+                        blocked_stop = True
+                        break
+                    rargs = _prepare_args(bstep)
+                    is_fin, fin_reason = inspect_tool_call_financial_policy(bstep.tool_name, rargs, user_input)
+                    if is_fin:
+                        record_financial_block(f"task_planner:step_{bstep.step_number}", f"{bstep.tool_name} {rargs}")
+                        all_success = False
+                        messages.append(fin_reason or "Blocked financial transaction step.")
+                        results.append({"step": bstep.step_number, "tool": bstep.tool_name, "error": "FINANCIAL_ACTION_PROHIBITED", "status": "blocked"})
+                        blocked_stop = True
+                        break
+                    batch_prepped.append((bstep, rargs))
+                if blocked_stop:
+                    for rem in plan.steps[idx + len(results):]:
+                        results.append({"step": rem.step_number, "tool": rem.tool_name, "status": "skipped"})
+                    break
+
+                def _exec_parallel(pair: Tuple[PlanStep, Dict[str, Any]]):
+                    bs, bargs = pair
+                    sid_key = f"{idempotency_key}:step_{bs.step_number}" if idempotency_key else None
+                    return bs, tool_registry.execute_tool(
+                        name=bs.tool_name,
+                        arguments=bargs,
+                        user_input=user_input,
+                        session_id=session_id,
+                        device_id=device_id,
+                        idempotency_key=sid_key,
+                    )
+
+                with ThreadPoolExecutor(max_workers=min(4, len(batch_prepped))) as pool:
+                    batch_outcomes = list(pool.map(_exec_parallel, batch_prepped))
+
+                failed_in_batch = False
+                for bs, res in batch_outcomes:
+                    step_record = {"step": bs.step_number, "tool": bs.tool_name, "result": res.to_dict()}
+                    results.append(step_record)
+                    pipeline_context[f"step_{bs.step_number}"] = res.to_dict()
+                    pipeline_context["last_step"] = res.to_dict()
+                    if not res.success:
+                        all_success = False
+                        step_record["status"] = "failed"
+                        messages.append(f"Step {bs.step_number} encountered an issue: {res.message}")
+                        failed_in_batch = True
+                    else:
+                        step_record["status"] = "completed"
+                        messages.append(res.message)
+                idx += len(batch)
+                if failed_in_batch:
+                    for rem in plan.steps[idx:]:
+                        results.append({"step": rem.step_number, "tool": rem.tool_name, "status": "skipped"})
+                    break
+                continue
+
+            lock_refusal = check_lock_screen_restriction(step.tool_name)
+            if lock_refusal:
+                all_success = False
+                messages.append(lock_refusal)
+                results.append({"step": step.step_number, "tool": step.tool_name, "error": "lock_screen_restriction"})
+                break
+
+            # 1. Resolve dynamic argument references (e.g. {{step_1.data.path}} or {{last_step.data.file_path}})
+            resolved_args = _prepare_args(step)
+
+            # 1b. Financial policy check on resolved step before tool execution
+            is_fin_step, fin_step_reason = inspect_tool_call_financial_policy(step.tool_name, resolved_args, user_input)
+            if is_fin_step:
+                record_financial_block(f"task_planner:step_{step.step_number}", f"{step.tool_name} {resolved_args}")
+                all_success = False
+                messages.append(fin_step_reason or "Blocked financial transaction step.")
+                results.append({"step": step.step_number, "tool": step.tool_name, "error": "FINANCIAL_ACTION_PROHIBITED", "status": "blocked"})
+                for remaining in plan.steps[idx + 1:]:
+                    results.append({"step": remaining.step_number, "tool": remaining.tool_name, "status": "skipped"})
+                break
 
             logger.info(f"Executing Plan Step {step.step_number}: {step.tool_name} with resolved args={resolved_args}")
             step_idem = f"{idempotency_key}:step_{step.step_number}" if idempotency_key else None
@@ -365,7 +471,7 @@ class TaskPlanner:
                 all_success = False
                 step_record["status"] = "requires_confirmation"
                 messages.append(f"Step {step.step_number} requires confirmation: {res.message}")
-                for remaining in plan.steps[plan.steps.index(step) + 1:]:
+                for remaining in plan.steps[idx + 1:]:
                     results.append({"step": remaining.step_number, "tool": remaining.tool_name, "status": "skipped"})
                 break
 
@@ -373,12 +479,13 @@ class TaskPlanner:
                 all_success = False
                 step_record["status"] = "failed"
                 messages.append(f"Step {step.step_number} encountered an issue: {res.message}")
-                for remaining in plan.steps[plan.steps.index(step) + 1:]:
+                for remaining in plan.steps[idx + 1:]:
                     results.append({"step": remaining.step_number, "tool": remaining.tool_name, "status": "skipped"})
                 break
             else:
                 step_record["status"] = "completed"
                 messages.append(res.message)
+            idx += 1
 
         final_msg = " ".join(messages)
         return all_success, final_msg, results

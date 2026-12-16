@@ -21,15 +21,6 @@ def utc_now_naive() -> datetime:
     return utc_now().replace(tzinfo=None)
 
 
-def as_utc(dt: Optional[datetime]) -> Optional[datetime]:
-    """Ensure a datetime retrieved from SQLite carries explicit UTC tzinfo when present."""
-    if dt is None:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
-
-
 def enqueue_notification(
     db,
     *,

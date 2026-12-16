@@ -663,16 +663,29 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       }
 
-      // Play synthesized audio if returned
+      // Play synthesized audio through authenticated fetch (browser <audio src> omits Bearer header)
       if (data.audio_url && audioEnabled && ttsAudioPlayer) {
-        ttsAudioPlayer.src = data.audio_url;
-        ttsAudioPlayer.play().catch(() => {});
-
-        if (dadusOrb) {
-          dadusOrb.attachAudioElement(ttsAudioPlayer);
-        }
+        (async () => {
+          try {
+            const audioRes = await apiFetch(data.audio_url);
+            if (!audioRes.ok) return;
+            const blob = await audioRes.blob();
+            if (ttsAudioPlayer._blobUrl) URL.revokeObjectURL(ttsAudioPlayer._blobUrl);
+            const objUrl = URL.createObjectURL(blob);
+            ttsAudioPlayer._blobUrl = objUrl;
+            ttsAudioPlayer.src = objUrl;
+            ttsAudioPlayer.play().catch(() => {});
+            if (dadusOrb) {
+              dadusOrb.attachAudioElement(ttsAudioPlayer);
+            }
+          } catch (e) {}
+        })();
 
         ttsAudioPlayer.onended = () => {
+          if (ttsAudioPlayer._blobUrl) {
+            URL.revokeObjectURL(ttsAudioPlayer._blobUrl);
+            ttsAudioPlayer._blobUrl = null;
+          }
           setSystemState('idle');
           if (interruptBtn) interruptBtn.style.display = 'none';
         };
@@ -749,9 +762,10 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // Suggestion Chips Click
-  document.querySelectorAll('.chip-item').forEach(chip => {
-    chip.addEventListener('click', () => {
+  // Suggestion Chips Click (both hero .action-chip and any .chip-item pills)
+  document.querySelectorAll('.action-chip, .chip-item').forEach(chip => {
+    chip.addEventListener('click', (ev) => {
+      ev.preventDefault();
       const cmd = chip.getAttribute('data-command');
       if (cmd) {
         dispatchUserCommand(cmd);
@@ -806,12 +820,18 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Lazy load data for selected panel
     if (panelId === 'tasks') loadAgendaData();
-    if (panelId === 'gmail') loadRecruiterEmails();
+    if (panelId === 'gmail') {
+      syncGmailOauthStatus();
+      loadRecruiterEmails();
+    }
     if (panelId === 'memory') loadMemoryData();
     if (panelId === 'activity') loadAuditLogs();
     if (panelId === 'tools') loadToolsMatrix();
     if (panelId === 'devices') loadDevicesData();
-    if (panelId === 'settings') loadLlmSettings();
+    if (panelId === 'settings') {
+      loadLlmSettings();
+      loadRuntimeDiagnostics();
+    }
     if (panelId === 'home' && dadusOrb) {
       setTimeout(() => dadusOrb._handleResize(), 50);
     }
@@ -1092,15 +1112,25 @@ document.addEventListener('DOMContentLoaded', () => {
   if (modalApproveBtn) {
     modalApproveBtn.addEventListener('click', async () => {
       if (!activeConfirmationId) return;
-      await resolveConfirmation(activeConfirmationId, true);
-      hideConfirmationModal();
+      const confId = activeConfirmationId;
+      const origLabel = modalApproveBtn.textContent;
+      modalApproveBtn.disabled = true;
+      modalApproveBtn.textContent = 'Authorizing...';
+      try {
+        await resolveConfirmation(confId, true);
+      } finally {
+        modalApproveBtn.disabled = false;
+        modalApproveBtn.textContent = origLabel;
+        hideConfirmationModal();
+      }
     });
   }
 
   if (modalRejectBtn) {
     modalRejectBtn.addEventListener('click', async () => {
       if (!activeConfirmationId) return;
-      await resolveConfirmation(activeConfirmationId, false);
+      const confId = activeConfirmationId;
+      await resolveConfirmation(confId, false);
       hideConfirmationModal();
     });
   }
@@ -1124,7 +1154,11 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       appendDialogue('assistant', data.message);
       setSystemState('idle', data.message);
-    } catch (e) {}
+    } catch (e) {
+      const msg = (e && e.message) ? `Confirmation request failed: ${e.message}` : 'Confirmation request failed.';
+      appendDialogue('assistant', msg);
+      setSystemState('error', msg);
+    }
   }
 
   // ==========================================================================
@@ -1155,12 +1189,178 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   // ==========================================================================
-  // 15. Intelligent Gmail & Recruiter Insights Controller
+  // 15. Intelligent Gmail, OAuth 2.0 & Recruiter Insights Controller
   // ==========================================================================
   const recruiterEmailsList = document.getElementById('recruiterEmailsList');
   const refreshGmailBtn = document.getElementById('refreshGmailBtn');
   const openWebGmailBtn = document.getElementById('openWebGmailBtn');
+  const gmailOauthBadge = document.getElementById('gmailOauthBadge');
+  const gmailOauthMeta = document.getElementById('gmailOauthMeta');
+  const gmailOauthStatusMsg = document.getElementById('gmailOauthStatusMsg');
+  const gmailOauthSetupBox = document.getElementById('gmailOauthSetupBox');
+  const toggleGmailSetupBtn = document.getElementById('toggleGmailSetupBtn');
+  const connectGmailBtn = document.getElementById('connectGmailBtn');
+  const disconnectGmailBtn = document.getElementById('disconnectGmailBtn');
+  const saveGmailClientCfgBtn = document.getElementById('saveGmailClientCfgBtn');
+  const gmailClientIdInput = document.getElementById('gmailClientIdInput');
+  const gmailClientSecretInput = document.getElementById('gmailClientSecretInput');
+  const gmailRawJsonInput = document.getElementById('gmailRawJsonInput');
+  const gmailRedirectHint = document.getElementById('gmailRedirectHint');
   let currentGmailFilter = 'all';
+
+  if (gmailRedirectHint) {
+    gmailRedirectHint.textContent = `${window.location.origin}/api/gmail/oauth/callback`;
+  }
+
+  function showGmailStatusMsg(text, isError = false) {
+    if (!gmailOauthStatusMsg) return;
+    if (!text) {
+      gmailOauthStatusMsg.style.display = 'none';
+      gmailOauthStatusMsg.textContent = '';
+      return;
+    }
+    gmailOauthStatusMsg.style.display = 'block';
+    gmailOauthStatusMsg.style.color = isError ? '#fca5a5' : '#86efac';
+    gmailOauthStatusMsg.textContent = text;
+  }
+
+  async function syncGmailOauthStatus() {
+    if (!gmailOauthBadge || !gmailOauthMeta) return;
+    try {
+      const res = await apiFetch('/api/gmail/oauth/status');
+      if (!res.ok) {
+        gmailOauthBadge.textContent = 'AUTH NEEDED';
+        gmailOauthMeta.textContent = 'Authenticate as Owner to manage Gmail OAuth.';
+        return;
+      }
+      const data = await res.json();
+      if (data.connected) {
+        gmailOauthBadge.textContent = 'CONNECTED';
+        gmailOauthBadge.style.background = 'rgba(16, 185, 129, 0.2)';
+        gmailOauthBadge.style.color = '#34d399';
+        const acct = data.account_email ? `Signed in as ${data.account_email}. ` : 'OAuth token active. ';
+        gmailOauthMeta.textContent = `${acct}Scopes: ${(data.scopes || []).length || 3} granted (read, compose, send gated by approval).`;
+        if (connectGmailBtn) connectGmailBtn.textContent = 'Reconnect Gmail';
+        if (disconnectGmailBtn) disconnectGmailBtn.style.display = 'inline-flex';
+      } else if (data.client_configured) {
+        gmailOauthBadge.textContent = 'READY TO SIGN IN';
+        gmailOauthBadge.style.background = 'rgba(56, 189, 248, 0.18)';
+        gmailOauthBadge.style.color = '#38bdf8';
+        gmailOauthMeta.textContent = 'Google OAuth client configured. Click Connect Gmail to sign in with Google.';
+        if (connectGmailBtn) connectGmailBtn.textContent = 'Connect Gmail';
+        if (disconnectGmailBtn) disconnectGmailBtn.style.display = 'none';
+      } else {
+        gmailOauthBadge.textContent = 'SETUP NEEDED';
+        gmailOauthBadge.style.background = 'rgba(245, 158, 11, 0.18)';
+        gmailOauthBadge.style.color = '#fbbf24';
+        gmailOauthMeta.textContent = 'Add your Google Cloud OAuth Client ID & Secret once, then sign in with Google.';
+        if (connectGmailBtn) connectGmailBtn.textContent = 'Connect Gmail';
+        if (disconnectGmailBtn) disconnectGmailBtn.style.display = 'none';
+      }
+    } catch (e) {
+      gmailOauthBadge.textContent = 'UNAVAILABLE';
+      gmailOauthMeta.textContent = 'Could not check Gmail OAuth status.';
+    }
+  }
+
+  async function beginGmailOauthFlow() {
+    showGmailStatusMsg('Preparing Google OAuth consent screen...');
+    try {
+      const res = await apiFetch('/api/gmail/oauth/start', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (data.error === 'GMAIL_CLIENT_CONFIG_MISSING') {
+          if (gmailOauthSetupBox) gmailOauthSetupBox.style.display = 'block';
+          showGmailStatusMsg(data.detail || 'Please add your Google OAuth Client ID & Secret below first.', true);
+          return;
+        }
+        showGmailStatusMsg(data.detail || `Failed to start Gmail OAuth (HTTP ${res.status}).`, true);
+        return;
+      }
+      if (data.auth_url) {
+        const popup = window.open(data.auth_url, 'dadus_gmail_oauth', 'width=540,height=680');
+        if (!popup) {
+          showGmailStatusMsg('Pop-up blocked. Allow pop-ups for DADUS or retry Connect Gmail.', true);
+        } else {
+          showGmailStatusMsg('Complete Google sign-in in the opened window to finish connecting Gmail.');
+        }
+      }
+    } catch (e) {
+      showGmailStatusMsg('Network error starting Gmail OAuth.', true);
+    }
+  }
+
+  if (toggleGmailSetupBtn && gmailOauthSetupBox) {
+    toggleGmailSetupBtn.addEventListener('click', () => {
+      const isHidden = gmailOauthSetupBox.style.display === 'none' || !gmailOauthSetupBox.style.display;
+      gmailOauthSetupBox.style.display = isHidden ? 'block' : 'none';
+    });
+  }
+
+  if (connectGmailBtn) {
+    connectGmailBtn.addEventListener('click', beginGmailOauthFlow);
+  }
+
+  if (disconnectGmailBtn) {
+    disconnectGmailBtn.addEventListener('click', async () => {
+      try {
+        const res = await apiFetch('/api/gmail/oauth/disconnect', { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.success) {
+          showGmailStatusMsg('Gmail OAuth token removed from this host.');
+          await syncGmailOauthStatus();
+        } else {
+          showGmailStatusMsg(data.detail || 'Could not disconnect Gmail.', true);
+        }
+      } catch (e) {
+        showGmailStatusMsg('Error disconnecting Gmail.', true);
+      }
+    });
+  }
+
+  if (saveGmailClientCfgBtn) {
+    saveGmailClientCfgBtn.addEventListener('click', async () => {
+      const rawJson = gmailRawJsonInput ? gmailRawJsonInput.value.trim() : '';
+      const clientId = gmailClientIdInput ? gmailClientIdInput.value.trim() : '';
+      const clientSecret = gmailClientSecretInput ? gmailClientSecretInput.value.trim() : '';
+      if (!rawJson && (!clientId || !clientSecret)) {
+        showGmailStatusMsg('Enter Client ID + Client Secret OR paste credentials.json.', true);
+        return;
+      }
+      try {
+        const res = await apiFetch('/api/gmail/oauth/client-config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(rawJson ? { raw_json: rawJson } : { client_id: clientId, client_secret: clientSecret })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showGmailStatusMsg(data.detail || 'Failed to save Google OAuth credentials.', true);
+          return;
+        }
+        if (gmailClientSecretInput) gmailClientSecretInput.value = '';
+        if (gmailRawJsonInput) gmailRawJsonInput.value = '';
+        if (gmailOauthSetupBox) gmailOauthSetupBox.style.display = 'none';
+        showGmailStatusMsg('OAuth client saved locally. Opening Google sign-in...');
+        await syncGmailOauthStatus();
+        await beginGmailOauthFlow();
+      } catch (e) {
+        showGmailStatusMsg('Error saving Google OAuth credentials.', true);
+      }
+    });
+  }
+
+  window.addEventListener('message', async (event) => {
+    if (event.origin !== window.location.origin) return;
+    const msg = event.data;
+    if (msg && msg.type === 'dadus-gmail-oauth') {
+      showGmailStatusMsg(msg.message || (msg.success ? 'Gmail connected.' : 'Gmail authorization failed.'), !msg.success);
+      await syncGmailOauthStatus();
+      if (msg.success) {
+        await loadRecruiterEmails(currentGmailFilter);
+      }
+    }
+  });
 
   async function loadRecruiterEmails(categoryFilter = null) {
     if (!recruiterEmailsList) return;
@@ -1173,7 +1373,11 @@ document.addEventListener('DOMContentLoaded', () => {
       const results = (data.data && data.data.results) ? data.data.results : [];
 
       if (!results.length) {
-        recruiterEmailsList.innerHTML = '<div class="empty-state">No matching recruiter responses found.</div>';
+        const emptyEl = document.createElement('div');
+        emptyEl.className = 'empty-state';
+        emptyEl.textContent = (!data.success && data.message) ? data.message : 'No matching recruiter responses found.';
+        recruiterEmailsList.innerHTML = '';
+        recruiterEmailsList.appendChild(emptyEl);
         return;
       }
 
@@ -1793,6 +1997,46 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (e) {
       console.warn('Could not load device info:', e);
     }
+  }
+
+  async function loadRuntimeDiagnostics() {
+    const routingEl = document.getElementById('diagRoutingVal');
+    const latencyEl = document.getElementById('diagLatencyVal');
+    const voiceEl = document.getElementById('diagVoiceVal');
+    const mcpEl = document.getElementById('diagMcpVal');
+    if (!routingEl) return;
+    try {
+      const [mRes, vRes, mcpRes] = await Promise.all([
+        apiFetch('/api/metrics/routing').catch(() => null),
+        apiFetch('/api/voice/health').catch(() => null),
+        apiFetch('/api/mcp/info').catch(() => null),
+      ]);
+      if (mRes && mRes.ok) {
+        const mData = await mRes.json();
+        const m = mData.metrics || {};
+        routingEl.textContent = `Total: ${m.total_requests || 0} | Deterministic: ${m.deterministic_count || 0} | LLM: ${m.llm_count || 0} | Blocked: ${m.blocked_count || 0}`;
+        if (latencyEl) {
+          latencyEl.textContent = `Path A Avg: ${Math.round(m.avg_deterministic_ms || 0)} ms | LLM Avg: ${Math.round(m.avg_llm_ms || 0)} ms`;
+        }
+      }
+      if (vRes && vRes.ok && voiceEl) {
+        const v = await vRes.json();
+        const activeStr = v.running || v.is_running || v.wake_listening ? 'Running' : 'Idle';
+        voiceEl.textContent = `${activeStr} (${v.state || v.stt_provider || 'ready'})`;
+      }
+      if (mcpRes && mcpRes.ok && mcpEl) {
+        const mcp = await mcpRes.json();
+        const info = mcp.serverInfo || {};
+        mcpEl.textContent = `${info.name || 'DADUS MCP'} v${info.version || '1.0'} (Protocol ${mcp.protocolVersion || '2024-11-05'})`;
+      }
+    } catch (e) {
+      routingEl.textContent = 'Unavailable';
+    }
+  }
+
+  const btnRefreshDiagnostics = document.getElementById('btnRefreshDiagnostics');
+  if (btnRefreshDiagnostics) {
+    btnRefreshDiagnostics.addEventListener('click', loadRuntimeDiagnostics);
   }
 
   function initializeAuthenticatedViews() {

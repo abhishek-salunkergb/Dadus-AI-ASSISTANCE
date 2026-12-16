@@ -99,6 +99,8 @@ class AgentSessionState(BaseModel):
 
         # Track active file/path
         file_cand = arguments.get("path") or arguments.get("file_path")
+        if not file_cand and result and isinstance(result.get("data"), dict):
+            file_cand = result["data"].get("path") or result["data"].get("latest")
         if file_cand and isinstance(file_cand, str):
             self.context_entities["active_file"] = file_cand
 
@@ -107,10 +109,35 @@ class AgentSessionState(BaseModel):
         if proj_cand and isinstance(proj_cand, str):
             self.context_entities["active_project"] = proj_cand
 
-        # Track active contact
+        # Track active contact & messaging application
         contact_cand = arguments.get("contact_name")
         if contact_cand and isinstance(contact_cand, str):
             self.context_entities["active_contact"] = contact_cand
+        if tool_name == "message_contact":
+            msg_app = arguments.get("app_name")
+            if not msg_app and result and isinstance(result.get("data"), dict):
+                contact_info = result["data"].get("contact")
+                if isinstance(contact_info, dict):
+                    msg_app = contact_info.get("app_id")
+            if msg_app and isinstance(msg_app, str):
+                self.context_entities["active_messaging_app"] = msg_app
+
+        if tool_name == "open_app" and result and result.get("success"):
+            opened = str(arguments.get("app_name") or "").strip().lower()
+            for alias, canonical in (
+                ("whatsapp", "whatsapp"),
+                ("telegram", "telegram"),
+                ("teams", "teams"),
+                ("phone link", "phone_link"),
+            ):
+                if alias in opened:
+                    self.context_entities["active_messaging_app"] = canonical
+                    break
+
+        if tool_name in ("message_contact", "find_contact") and result and isinstance(result.get("data"), dict):
+            resolved_msg_app = result["data"].get("app_id")
+            if isinstance(resolved_msg_app, str) and resolved_msg_app.strip():
+                self.context_entities["active_messaging_app"] = resolved_msg_app.strip()
 
         # Track active email thread / full message / active draft for multi-turn revisions
         thread_cand = arguments.get("thread_id")

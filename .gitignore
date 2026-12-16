@@ -77,7 +77,6 @@ android/.idea/
 data/credentials/
 data/scratch/*
 !data/scratch/.gitkeep
-testinhpython.py
 
 # Packaged Windows release binaries, build staging, and marketing media
 release/build/

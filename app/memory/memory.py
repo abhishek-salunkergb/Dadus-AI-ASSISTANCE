@@ -111,6 +111,25 @@ class MemoryStore:
                 return "Firefox"
         return None
 
+    def get_preferred_messaging_app(self) -> Optional[str]:
+        """Helper to get user's preferred messaging application if stored."""
+        for key in ["preferred_messaging_app", "messaging_app", "default_messaging_app", "favorite_messaging_app"]:
+            val = self.get(key)
+            if val:
+                return val
+        matches = self.search("messaging") + self.search("chat")
+        for m in matches:
+            v = m["value"].lower()
+            if "whatsapp" in v:
+                return "WhatsApp Desktop"
+            if "telegram" in v:
+                return "Telegram Desktop"
+            if "teams" in v:
+                return "Microsoft Teams"
+            if "sms" in v:
+                return "Android SMS"
+        return None
+
     def get_preferred_code_editor(self) -> Optional[str]:
         """Helper to get user's preferred coding editor/IDE."""
         for key in ["preferred_editor", "code_editor", "editor", "ide"]:
@@ -166,6 +185,13 @@ class MemoryStore:
             if b:
                 return f"Boss, your preferred browser is {b}."
             return "Boss, you haven't specified a preferred browser yet."
+
+        # Messaging app preference
+        if any(w in lower for w in ["messaging app", "chat app", "texting app", "prefer to message", "message preference"]):
+            mapp = self.get_preferred_messaging_app()
+            if mapp:
+                return f"Boss, your preferred messaging app is {mapp}."
+            return "Boss, you haven't specified a preferred messaging app yet."
 
         # Coding editor
         if any(w in lower for w in ["code editor", "editor", "ide"]):

@@ -32,6 +32,87 @@ def _resolve_user_data_root() -> Path:
 USER_DATA_ROOT: Path = _resolve_user_data_root()
 
 
+def resolve_windows_known_folder(folder_kind: str) -> Path:
+    """Resolve real Windows Known Folders (including OneDrive-redirected Documents/Desktop/Downloads)."""
+    kind = (folder_kind or "documents").strip().lower()
+    fallback_names = {"documents": "Documents", "desktop": "Desktop", "downloads": "Downloads"}
+    fallback = Path.home() / fallback_names.get(kind, "Documents")
+
+    if sys.platform != "win32":
+        return fallback
+
+    # 1. Windows Shell Known Folder API (SHGetKnownFolderPath)
+    guids = {
+        "documents": "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}",
+        "desktop": "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}",
+        "downloads": "{374DE290-123F-4565-9164-39C4925E467B}",
+    }
+    reg_keys = {"documents": "Personal", "desktop": "Desktop", "downloads": "{374DE290-123F-4565-9164-39C4925E467B}"}
+    guid_str = guids.get(kind)
+    if guid_str:
+        try:
+            import ctypes
+            import uuid
+            from ctypes import wintypes
+
+            class GUID(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", wintypes.DWORD),
+                    ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD),
+                    ("Data4", ctypes.c_ubyte * 8),
+                ]
+
+            u = uuid.UUID(guid_str)
+            g = GUID(u.time_low, u.time_mid, u.time_hi_version, (ctypes.c_ubyte * 8).from_buffer_copy(u.bytes[8:]))
+            p_path = ctypes.c_wchar_p()
+            hr = ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(g), 0, None, ctypes.byref(p_path))
+            if hr == 0 and p_path.value:
+                resolved = Path(p_path.value)
+                ctypes.windll.ole32.CoTaskMemFree(p_path)
+                if resolved.exists():
+                    return resolved
+        except Exception:
+            pass
+
+    # 2. Registry User Shell Folders fallback
+    reg_val = reg_keys.get(kind)
+    if reg_val:
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as key:
+                raw, _ = winreg.QueryValueEx(key, reg_val)
+                expanded = Path(os.path.expandvars(str(raw)))
+                if expanded.exists():
+                    return expanded
+        except Exception:
+            pass
+
+    return fallback
+
+
+def resolve_default_search_roots() -> List[str]:
+    """Return deduplicated user search roots including dynamically resolved OneDrive Known Folders."""
+    candidates = [
+        resolve_windows_known_folder("documents"),
+        resolve_windows_known_folder("desktop"),
+        resolve_windows_known_folder("downloads"),
+        Path.home() / "Desktop",
+        Path.home() / "Documents",
+        Path.home() / "Downloads",
+        USER_DATA_ROOT,
+    ]
+    roots: List[str] = []
+    seen = set()
+    for c in candidates:
+        s = str(c)
+        key = s.lower()
+        if key not in seen:
+            seen.add(key)
+            roots.append(s)
+    return roots
+
+
 def _bootstrap_frozen_first_run_env() -> Path:
     """Create a non-secret starter .env inside writable USER_DATA_ROOT on first frozen launch."""
     env_path = USER_DATA_ROOT / ".env"
@@ -133,12 +214,7 @@ class Settings(BaseSettings):
     # Security & Permission Settings
     REQUIRE_CONFIRMATIONS: bool = Field(default=True, description="Strictly enforce confirmation on sensitive tools")
     CONFIRMATION_TIMEOUT_SECONDS: int = Field(default=60)
-    ALLOWED_SEARCH_ROOTS: List[str] = Field(default_factory=lambda: [
-        str(Path.home() / "Desktop"),
-        str(Path.home() / "Documents"),
-        str(Path.home() / "Downloads"),
-        str(USER_DATA_ROOT)
-    ])
+    ALLOWED_SEARCH_ROOTS: List[str] = Field(default_factory=resolve_default_search_roots)
 
     # API & UI Server
     API_HOST: str = Field(default="127.0.0.1")

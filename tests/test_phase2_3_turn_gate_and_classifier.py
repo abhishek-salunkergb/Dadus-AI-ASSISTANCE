@@ -158,3 +158,27 @@ def test_llm_empty_response_tracks_honest_fallback_metrics(monkeypatch):
 
     snap = routing_metrics.snapshot()
     assert snap["llm_fallback_count"] >= 1
+
+
+def test_close_app_uses_deterministic_path_a_without_llm(monkeypatch):
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk-test-phase23-key-0005")
+    agent = DadusAgent()
+
+    with patch.object(llm_manager, "chat_completion", side_effect=AssertionError("close Notepad must use Path A without LLM")), \
+         patch("app.tools.apps.CloseAppTool.execute", return_value=ToolResult(
+             tool_name="close_app",
+             success=True,
+             execution_status=ExecutionStatus.VERIFIED,
+             message="Closed Notepad.",
+         )) as m_close:
+        r = agent.process_input("Close Notepad", session_id="p23_close_notepad")
+        assert r.status == TurnState.DONE.value
+        assert r.tool_called == "close_app"
+        assert m_close.called
+        assert agent.get_or_create_session("p23_close_notepad").execution_path == TurnExecutionPath.PATH_A_DIRECT.value
+
+    # Generic non-app phrase must NOT trigger deterministic close_app
+    from app.agent.router import intent_router
+    c_non, _ = intent_router.route_fast_path("close that discussion")
+    assert c_non is None
+

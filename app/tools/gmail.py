@@ -6,9 +6,14 @@ Strictly adheres to data integrity: zero synthetic or fabricated email records.
 import os
 import re
 import json
+import time
+import base64
+import hashlib
+import secrets
+import threading
 import logging
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Tuple
 
@@ -36,7 +41,10 @@ CATEGORIES = [
 ]
 
 GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
+GOOGLE_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
+GMAIL_PROFILE_ENDPOINT = f"{GMAIL_API_BASE}/profile"
+OAUTH_STATE_TTL_SECONDS = 600
 
 
 class GmailClient:
@@ -48,15 +56,403 @@ class GmailClient:
         BASE_DIR / "gmail_token.json",
         BASE_DIR / "credentials.json",
     ]
-    SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
+    CLIENT_CONFIG_PATHS = [
+        settings.DATA_DIR / "credentials" / "credentials.json",
+        BASE_DIR / "credentials.json",
+    ]
+    SCOPES = [
+        "https://www.googleapis.com/auth/gmail.readonly",
+        "https://www.googleapis.com/auth/gmail.compose",
+        "https://www.googleapis.com/auth/gmail.send",
+    ]
+    _oauth_lock = threading.Lock()
+    _pending_oauth_states: Dict[str, Dict[str, Any]] = {}
 
     @classmethod
     def _find_token_file(cls) -> Optional[Path]:
-        """Locates the active OAuth token or credentials file if present."""
+        """Locates the active OAuth token file if present (skipping client-only OAuth config files)."""
         for p in cls.TOKEN_PATHS:
-            if p.exists():
-                return p
+            if not p.exists():
+                continue
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and (
+                    data.get("access_token") or data.get("token") or data.get("refresh_token")
+                ):
+                    return p
+            except Exception:
+                continue
         return None
+
+    @classmethod
+    def _target_token_path(cls) -> Path:
+        """Returns the primary file path where OAuth tokens should be saved."""
+        for p in cls.TOKEN_PATHS:
+            if "token" in p.name.lower():
+                return p
+        if cls.TOKEN_PATHS:
+            return cls.TOKEN_PATHS[0]
+        return settings.DATA_DIR / "credentials" / "gmail_token.json"
+
+    @classmethod
+    def _target_client_config_path(cls) -> Path:
+        """Returns the primary path for storing Google OAuth client credentials."""
+        if cls.CLIENT_CONFIG_PATHS:
+            return cls.CLIENT_CONFIG_PATHS[0]
+        return settings.DATA_DIR / "credentials" / "credentials.json"
+
+    @classmethod
+    def _atomic_write_json(cls, target_path: Path, payload: Dict[str, Any]) -> None:
+        """Writes JSON atomically via temp file + os.replace."""
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target_path.with_name(f".{target_path.name}.{secrets.token_hex(4)}.tmp")
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        os.replace(tmp_path, target_path)
+
+    @classmethod
+    def _parse_client_payload(cls, raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Extracts client_id/client_secret/redirect_uris from Desktop, Web, or flat OAuth JSON."""
+        if not isinstance(raw, dict):
+            return None
+        if isinstance(raw.get("installed"), dict):
+            section = raw["installed"]
+            client_type = "installed"
+        elif isinstance(raw.get("web"), dict):
+            section = raw["web"]
+            client_type = "web"
+        else:
+            section = raw
+            client_type = "flat"
+
+        client_id = str(section.get("client_id") or "").strip()
+        client_secret = str(section.get("client_secret") or "").strip()
+        if not client_id:
+            return None
+        redirects = section.get("redirect_uris")
+        redirect_list = [str(u).strip() for u in redirects if str(u).strip()] if isinstance(redirects, list) else []
+        return {
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "client_type": client_type,
+            "redirect_uris": redirect_list,
+        }
+
+    @classmethod
+    def load_oauth_client_config(cls) -> Optional[Dict[str, Any]]:
+        """Loads Google OAuth Client ID/Secret from env vars or credentials.json without leaking secrets."""
+        env_client_id = (
+            os.environ.get("GOOGLE_CLIENT_ID")
+            or os.environ.get("GMAIL_CLIENT_ID")
+            or ""
+        ).strip()
+        env_client_secret = (
+            os.environ.get("GOOGLE_CLIENT_SECRET")
+            or os.environ.get("GMAIL_CLIENT_SECRET")
+            or ""
+        ).strip()
+        if env_client_id and env_client_secret:
+            return {
+                "client_id": env_client_id,
+                "client_secret": env_client_secret,
+                "client_type": "env",
+                "redirect_uris": [],
+                "source": "environment",
+            }
+
+        seen: set[Path] = set()
+        candidates: List[Path] = []
+        target_dir_cfg = cls._target_token_path().parent / "credentials.json"
+        for path in [target_dir_cfg, *cls.CLIENT_CONFIG_PATHS]:
+            resolved = path
+            if resolved not in seen:
+                seen.add(resolved)
+                candidates.append(resolved)
+
+        for cfg_path in candidates:
+            if not cfg_path.exists():
+                continue
+            try:
+                with open(cfg_path, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                parsed = cls._parse_client_payload(raw)
+                if parsed:
+                    parsed["source"] = str(cfg_path)
+                    return parsed
+            except Exception as ex:
+                logger.debug(f"Could not parse OAuth client config at {cfg_path}: {ex}")
+        return None
+
+    @classmethod
+    def save_oauth_client_config(
+        cls,
+        client_id: Optional[str] = None,
+        client_secret: Optional[str] = None,
+        raw_json: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Validates and saves Google OAuth client configuration to data/credentials/credentials.json."""
+        parsed: Optional[Dict[str, Any]] = None
+        if raw_json is not None:
+            if isinstance(raw_json, str):
+                raw_obj = json.loads(raw_json.strip())
+            elif isinstance(raw_json, dict):
+                raw_obj = raw_json
+            else:
+                raise ValueError("Invalid OAuth credentials JSON format.")
+            parsed = cls._parse_client_payload(raw_obj)
+            if not parsed:
+                raise ValueError("OAuth JSON must contain valid 'client_id' (under 'installed', 'web', or root).")
+        else:
+            cid = str(client_id or "").strip()
+            csec = str(client_secret or "").strip()
+            if not cid or not csec:
+                raise ValueError("Both Google OAuth Client ID and Client Secret are required.")
+            parsed = {
+                "client_id": cid,
+                "client_secret": csec,
+                "client_type": "installed",
+                "redirect_uris": [
+                    "http://localhost:8000/api/gmail/oauth/callback",
+                    "http://127.0.0.1:8000/api/gmail/oauth/callback",
+                ],
+            }
+
+        if not parsed.get("client_id") or not parsed.get("client_secret"):
+            raise ValueError("OAuth client configuration requires both client_id and client_secret.")
+
+        target_path = cls._target_client_config_path()
+        default_redirects = parsed["redirect_uris"] or [
+            "http://localhost:8000/api/gmail/oauth/callback",
+            "http://127.0.0.1:8000/api/gmail/oauth/callback",
+        ]
+        section_key = "web" if parsed["client_type"] == "web" else "installed"
+        stored = {
+            section_key: {
+                "client_id": parsed["client_id"],
+                "client_secret": parsed["client_secret"],
+                "auth_uri": GOOGLE_AUTH_ENDPOINT,
+                "token_uri": GOOGLE_TOKEN_ENDPOINT,
+                "redirect_uris": default_redirects,
+            }
+        }
+        cls._atomic_write_json(target_path, stored)
+        logger.info("Saved Google OAuth client configuration for Gmail integration.")
+        return {
+            "client_configured": True,
+            "client_type": section_key,
+            "config_location": str(target_path),
+            "redirect_uris": default_redirects,
+        }
+
+    @classmethod
+    def _purge_expired_oauth_states(cls) -> None:
+        now = time.time()
+        expired = [k for k, v in cls._pending_oauth_states.items() if now > float(v.get("expires_at", 0))]
+        for k in expired:
+            cls._pending_oauth_states.pop(k, None)
+
+    @classmethod
+    def start_oauth_flow(
+        cls,
+        redirect_uri: str,
+        device_id: Optional[str] = None,
+        scopes: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Starts an Authorization Code + PKCE Google OAuth 2.0 flow for the owner."""
+        client_cfg = cls.load_oauth_client_config()
+        if not client_cfg:
+            raise ValueError("GMAIL_CLIENT_CONFIG_MISSING")
+
+        chosen_scopes = list(scopes or cls.SCOPES)
+        state = secrets.token_urlsafe(32)
+        code_verifier = secrets.token_urlsafe(64)
+        digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+        code_challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+        with cls._oauth_lock:
+            cls._purge_expired_oauth_states()
+            cls._pending_oauth_states[state] = {
+                "code_verifier": code_verifier,
+                "redirect_uri": redirect_uri,
+                "device_id": device_id,
+                "scopes": chosen_scopes,
+                "expires_at": time.time() + OAUTH_STATE_TTL_SECONDS,
+            }
+
+        params = {
+            "client_id": client_cfg["client_id"],
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": " ".join(chosen_scopes),
+            "access_type": "offline",
+            "prompt": "consent select_account",
+            "include_granted_scopes": "true",
+            "state": state,
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
+        }
+        auth_url = f"{GOOGLE_AUTH_ENDPOINT}?{urllib.parse.urlencode(params)}"
+        return {
+            "auth_url": auth_url,
+            "state": state,
+            "redirect_uri": redirect_uri,
+            "scopes": chosen_scopes,
+            "expires_in": OAUTH_STATE_TTL_SECONDS,
+        }
+
+    @classmethod
+    def complete_oauth_callback(
+        cls,
+        code: Optional[str],
+        state: Optional[str],
+        error: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Validates single-use CSRF state, exchanges code via PKCE, and persists token JSON."""
+        if not state:
+            return {"success": False, "error": "INVALID_OAUTH_STATE", "message": "Missing OAuth state parameter."}
+
+        with cls._oauth_lock:
+            cls._purge_expired_oauth_states()
+            pending = cls._pending_oauth_states.pop(state, None)
+
+        if not pending:
+            return {
+                "success": False,
+                "error": "INVALID_OR_EXPIRED_STATE",
+                "message": "OAuth state is invalid, expired, or already used. Please retry Connect Gmail.",
+            }
+
+        if error:
+            return {
+                "success": False,
+                "error": f"OAUTH_{str(error).upper()}",
+                "message": f"Google authorization was declined or returned an error: {error}.",
+            }
+
+        if not code:
+            return {"success": False, "error": "MISSING_AUTH_CODE", "message": "Google callback did not include an authorization code."}
+
+        client_cfg = cls.load_oauth_client_config()
+        if not client_cfg:
+            return {
+                "success": False,
+                "error": "GMAIL_CLIENT_CONFIG_MISSING",
+                "message": "Google OAuth client configuration was not found on the DADUS host.",
+            }
+
+        token_payload = {
+            "client_id": client_cfg["client_id"],
+            "client_secret": client_cfg["client_secret"],
+            "code": code,
+            "code_verifier": pending["code_verifier"],
+            "redirect_uri": pending["redirect_uri"],
+            "grant_type": "authorization_code",
+        }
+        try:
+            resp = requests.post(GOOGLE_TOKEN_ENDPOINT, data=token_payload, timeout=15)
+        except Exception as ex:
+            logger.error(f"Gmail OAuth token exchange network failure: {ex}")
+            return {"success": False, "error": "TOKEN_EXCHANGE_FAILED", "message": f"Network error reaching Google token endpoint: {ex}"}
+
+        if resp.status_code != 200:
+            err_detail = ""
+            try:
+                err_json = resp.json()
+                err_detail = err_json.get("error_description") or err_json.get("error") or ""
+            except Exception:
+                err_detail = resp.text[:200]
+            return {
+                "success": False,
+                "error": "TOKEN_EXCHANGE_REJECTED",
+                "message": f"Google rejected token exchange (HTTP {resp.status_code}): {err_detail or 'check redirect URI and OAuth test user configuration'}.",
+            }
+
+        tok_data = resp.json()
+        access_token = tok_data.get("access_token")
+        if not access_token:
+            return {"success": False, "error": "MISSING_ACCESS_TOKEN", "message": "Google token response omitted access_token."}
+
+        expires_in = tok_data.get("expires_in")
+        expiry_iso = None
+        if isinstance(expires_in, (int, float)) and expires_in > 0:
+            expiry_iso = (datetime.now(timezone.utc) + timedelta(seconds=float(expires_in))).isoformat()
+
+        granted_scope_raw = str(tok_data.get("scope") or "")
+        granted_scopes = granted_scope_raw.split() if granted_scope_raw else list(pending.get("scopes") or cls.SCOPES)
+
+        account_email: Optional[str] = None
+        try:
+            prof_resp = requests.get(
+                GMAIL_PROFILE_ENDPOINT,
+                headers={"Authorization": f"Bearer {access_token}"},
+                timeout=8,
+            )
+            if prof_resp.status_code == 200:
+                account_email = prof_resp.json().get("emailAddress")
+        except Exception:
+            pass
+
+        existing_refresh = None
+        existing_path = cls._target_token_path()
+        if existing_path.exists():
+            try:
+                with open(existing_path, "r", encoding="utf-8") as f:
+                    existing_refresh = json.load(f).get("refresh_token")
+            except Exception:
+                pass
+
+        token_record = {
+            "access_token": access_token,
+            "refresh_token": tok_data.get("refresh_token") or existing_refresh,
+            "token_uri": GOOGLE_TOKEN_ENDPOINT,
+            "client_id": client_cfg["client_id"],
+            "client_secret": client_cfg["client_secret"],
+            "scopes": granted_scopes,
+            "expiry": expiry_iso,
+            "account_email": account_email,
+            "obtained_at": datetime.now(timezone.utc).isoformat(),
+        }
+        cls._atomic_write_json(existing_path, token_record)
+        logger.info("Gmail OAuth token saved successfully.")
+        return {
+            "success": True,
+            "connected": True,
+            "account_email": account_email,
+            "scopes": granted_scopes,
+            "token_location": str(existing_path),
+            "message": f"Gmail connected successfully{f' as {account_email}' if account_email else ''}.",
+        }
+
+    @classmethod
+    def get_connection_status(cls) -> Dict[str, Any]:
+        """Returns safe OAuth status metadata without exposing secrets or raw tokens."""
+        client_cfg = cls.load_oauth_client_config()
+        token_path = cls._find_token_file()
+        token_data: Dict[str, Any] = {}
+        if token_path and token_path.exists():
+            try:
+                with open(token_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict) and (loaded.get("access_token") or loaded.get("token") or loaded.get("refresh_token")):
+                    token_data = loaded
+            except Exception:
+                token_data = {}
+
+        connected = cls.is_connected()
+        granted_scopes = token_data.get("scopes") if isinstance(token_data.get("scopes"), list) else []
+        missing_scopes = [s for s in cls.SCOPES if s not in granted_scopes] if granted_scopes else (list(cls.SCOPES) if not connected else [])
+        return {
+            "connected": connected,
+            "client_configured": client_cfg is not None,
+            "client_type": client_cfg.get("client_type") if client_cfg else None,
+            "account_email": token_data.get("account_email") if connected else None,
+            "scopes": granted_scopes,
+            "required_scopes": list(cls.SCOPES),
+            "missing_scopes": missing_scopes,
+            "can_refresh": bool(token_data.get("refresh_token")),
+            "token_location": "data/credentials/gmail_token.json",
+        }
 
     @classmethod
     def is_connected(cls) -> bool:
@@ -120,9 +516,24 @@ class GmailClient:
 
             # Attempt refresh if expired and refresh_token is available
             if is_expired:
-                if refresh_token and client_id and client_secret:
-                    return cls._refresh_token(token_path, refresh_token, client_id, client_secret)
+                if refresh_token:
+                    if not (client_id and client_secret):
+                        cfg = cls.load_oauth_client_config()
+                        if cfg:
+                            client_id = client_id or cfg.get("client_id")
+                            client_secret = client_secret or cfg.get("client_secret")
+                    if client_id and client_secret:
+                        return cls._refresh_token(token_path, refresh_token, client_id, client_secret)
                 return None
+
+            if not access_token and refresh_token:
+                if not (client_id and client_secret):
+                    cfg = cls.load_oauth_client_config()
+                    if cfg:
+                        client_id = client_id or cfg.get("client_id")
+                        client_secret = client_secret or cfg.get("client_secret")
+                if client_id and client_secret:
+                    return cls._refresh_token(token_path, refresh_token, client_id, client_secret)
 
             return access_token if access_token else None
         except Exception as ex:
@@ -154,10 +565,10 @@ class GmailClient:
                         data["access_token"] = new_token
                         expires_in = payload.get("expires_in")
                         if isinstance(expires_in, (int, float)) and expires_in > 0:
-                            from datetime import timedelta
                             data["expiry"] = (datetime.now(timezone.utc) + timedelta(seconds=float(expires_in))).isoformat()
-                        with open(token_path, "w", encoding="utf-8") as f:
-                            json.dump(data, f, indent=2)
+                        if payload.get("refresh_token"):
+                            data["refresh_token"] = payload["refresh_token"]
+                        cls._atomic_write_json(token_path, data)
                     except Exception:
                         pass
                     return new_token
